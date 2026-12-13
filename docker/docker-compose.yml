@@ -5,6 +5,7 @@ name: gosmart-graphite
 
 services:
   graph-server:
+    image: imanabu/gosmart-graphite:0.1.0
     build:
       # Resolved relative to this file's directory (docker/), so `..`
       # restores the repository root as the Docker build context.

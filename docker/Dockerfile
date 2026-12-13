@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # ==============================================================================
 # Multi-stage Dockerfile for Gosmart.Health GRAPHITE
 # Base image: Python 3.14 (Debian Slim)
@@ -31,7 +32,8 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 
 # Install locked production dependencies without installing the root project itself
-RUN uv sync --frozen --no-dev --no-install-project
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev --no-install-project
 
 # Copy project source, NLU training data, and metadata needed by build backend (hatchling)
 COPY README.md LICENSE ./
@@ -39,7 +41,8 @@ COPY src/ ./src/
 COPY training/ ./training/
 
 # Install root project into virtual environment and build the clinical NLU intent models bundle
-RUN uv sync --frozen --no-dev \
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --frozen --no-dev \
     && uv run gosmart-clinical-nlu train --training-dir training --out nlu_models/intent_models.zip
 
 # ------------------------------------------------------------------------------
@@ -47,8 +50,16 @@ RUN uv sync --frozen --no-dev \
 # ------------------------------------------------------------------------------
 FROM python:3.14-slim AS runner
 
-LABEL maintainer="GoSmart Health" \
-      description="Gosmart.Health GRAPHITE — Graph-Based Clinical DICOM and FHIR Integrated Server on Python 3.14"
+ARG APP_VERSION=0.1.0
+ARG VCS_REF=unknown
+
+LABEL org.opencontainers.image.title="Gosmart.Health GRAPHITE" \
+      org.opencontainers.image.description="Gosmart.Health GRAPHITE — Graph-Based Clinical DICOM and FHIR Integrated Server on Python 3.14" \
+      org.opencontainers.image.url="https://github.com/gosmart-health/gosmart-graphite" \
+      org.opencontainers.image.source="https://github.com/gosmart-health/gosmart-graphite" \
+      org.opencontainers.image.version="${APP_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.licenses="Apache-2.0"
 
 # Runtime system dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \

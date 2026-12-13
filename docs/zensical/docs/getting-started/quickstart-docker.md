@@ -73,13 +73,27 @@ variables, either:
     Inside Docker Compose, the Graph Server reaches Neo4j over the Compose
     network at `bolt://neo4j:7687`.
 
-## Option B: Build Standalone Image
+## Option B: Build Standalone or Multi-Arch Image
 
-Build the Docker image independently:
+Build for your local host architecture using the release helper scripts (loads into local Docker):
 
 ```bash
-docker build -t gosmart-graphite -f docker/Dockerfile .
+# Linux / macOS (Bash)
+./docker/release.sh --load
 ```
+
+```powershell
+# Windows 11 (PowerShell 7)
+./docker/release.ps1 -Load
+```
+
+Or build directly with Docker:
+
+```bash
+docker build -t imanabu/gosmart-graphite:0.1.0 -f docker/Dockerfile .
+```
+
+To validate a multi-architecture Linux build (`linux/amd64`, `linux/arm64`) or publish to Docker Hub (`imanabu/gosmart-graphite`), see [`docker/README.md`](https://github.com/gosmart-health/gosmart-graphite/blob/main/docker/README.md).
 
 Run standalone against an external Neo4j instance:
 
