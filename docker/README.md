@@ -90,6 +90,6 @@ Log in interactively (`docker login`) or set `DOCKERHUB_USERNAME` and `DOCKERHUB
 ## CI/CD Integration
 
 The GitHub Actions workflow [`.github/workflows/docker-release.yml`](../.github/workflows/docker-release.yml) calls `./docker/release.sh`:
-- **Pull requests to `main`**: Runs multi-arch (`linux/amd64,linux/arm64`) **build-only** validation (does not push).
+- **Pull requests to `main`**: Runs `linux/amd64` **build-only** validation (does not push).
 - **Pushes to `main` / `v*` tags**: Runs build-only by default (no auto-push). To enable automatic Docker Hub publishing, configure repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` and set repository variable `DOCKERHUB_AUTO_RELEASE=true`.
 - **Manual trigger (`workflow_dispatch`)**: Allows triggering a build or `--push` directly from the GitHub Actions UI.
