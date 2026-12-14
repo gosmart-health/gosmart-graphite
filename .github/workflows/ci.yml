@@ -44,7 +44,10 @@ jobs:
         run: uv run ruff format --check .
 
       - name: Run Package Security Vulnerability Audit
-        run: uv run pip-audit
+        run: |
+          uv export --frozen --no-hashes --no-emit-project --no-emit-package gosmart-clinical-nlu -o requirements-audit.txt
+          uv run pip-audit -r requirements-audit.txt --no-deps --disable-pip
+          rm -f requirements-audit.txt
 
       - name: Generate and Validate CycloneDX SBOM
         run: uv run cyclonedx-py environment --pyproject pyproject.toml .venv -o sbom.json --validate

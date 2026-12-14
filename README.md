@@ -107,6 +107,7 @@ uv run ruff format --check .
 ### In-Repo Engineering & Ops Resources
 
 - [Zensical Documentation Guide](./docs/zensical/README.md)
+- [Docker Support & Release Guide](./docker/README.md)
 - [Design Controls & Regulatory Specifications](./docs/design/README.md)
 - [DevOps Scripts Guide](./devop-scripts/README.md)
 - [Local Neo4j Docker Guide](./neo4j-local-docker/README.md)
