@@ -100,6 +100,9 @@ Supported URI schemes:
 | `GOSMART_GS_DICOM_AE_TITLE` | `GOSMART_GRAPHITE` | Default local DICOM Application Entity Title |
 | `GOSMART_GS_DICOM_SCP_PORT` | `11112` | Default DICOM `C-STORE` / `C-ECHO` SCP port |
 | `GOSMART_GS_DICOM_MAX_PDU` | `16382` | Maximum PDU length in bytes |
+| `GOSMART_GS_DICOM_TRANSCODE_MAX_WORKERS` | `4` | Worker pool size for `DicomTranscodeActor` on-demand transcoding & WADO rendering |
+| `GOSMART_GS_DICOM_TRANSCODE_TIMEOUT_SEC` | `60.0` | Timeout in seconds for synchronous transcode actor requests |
+| `GOSMART_GS_DICOM_JPEG_QUALITY` | `90` | Default JPEG quality (`1`–`100`) for Color Ultrasound JPEG Process 1 and WADO-RS rendered JPEGs |
 
 ## Authentication & Security
 

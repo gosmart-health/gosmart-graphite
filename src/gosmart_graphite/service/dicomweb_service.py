@@ -1,3 +1,4 @@
+import io
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -6,11 +7,14 @@ from pydicom.dataset import Dataset
 from pydicom.values import MultiValue, PersonName, Sequence
 
 from gosmart_graphite.actor.audit_actor import record_audit
+from gosmart_graphite.actor.transcode_actor import request_render_wado_jpeg, request_transcode_dicom
 from gosmart_graphite.core.config import get_settings
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.model.audit import AuditAction
+from gosmart_graphite.model.media import StorageScheme
 from gosmart_graphite.service.graph_service import graph_service
 from gosmart_graphite.service.media_service import media_service
+from gosmart_graphite.service.transcode_service import build_wado_transform_key
 
 logger = get_logger("gosmart_gs.dicomweb")
 
@@ -347,6 +351,67 @@ class DicomWebService:
                 logger.warning("dicom_read_error", file=str(dcm_file), error=str(e))
         return results
 
+    def _resolve_local_path_if_exists(self, storage_uri: str) -> Optional[Path]:
+        """Return a local Path if storage_uri points to an existing local file, else None."""
+        parsed = media_service.parse_uri(storage_uri)
+        if parsed.scheme in (StorageScheme.FILE, StorageScheme.UNC):
+            p = Path(parsed.fsspec_path)
+            if p.exists():
+                return p
+        return None
+
+    def _find_instance_storage_info(
+        self,
+        study_uid: Optional[str] = None,
+        series_uid: Optional[str] = None,
+        sop_uid: str = "",
+        accessible_group_ids: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve instance metadata, storage_uri, and cached representations from Neo4j or local fallback."""
+        inst_info = graph_service.get_instance_with_representations_sync(
+            sop_uid=sop_uid,
+            study_uid=study_uid,
+            series_uid=series_uid,
+            accessible_group_ids=accessible_group_ids,
+        )
+        if inst_info and inst_info.get("storage_uri"):
+            try:
+                if media_service.exists_sync(inst_info["storage_uri"]):
+                    return inst_info
+            except Exception as err:
+                logger.warning("wado_storage_exists_check_failed", uri=inst_info["storage_uri"], error=str(err))
+
+        # Fallback: check configured local storage path directly (only when unconstrained/admin)
+        if accessible_group_ids is None:
+            storage_path = self.get_storage_path()
+            dcm_file = storage_path / f"{sop_uid}.dcm"
+            if dcm_file.exists():
+                return {
+                    "sop_instance_uid": sop_uid,
+                    "study_instance_uid": study_uid,
+                    "series_instance_uid": series_uid,
+                    "storage_uri": f"file://{dcm_file.resolve().as_posix()}",
+                    "cached_representations": [],
+                }
+            for candidate in storage_path.glob("*.dcm"):
+                try:
+                    ds = pydicom.dcmread(str(candidate), stop_before_pixels=True)
+                    if getattr(ds, "SOPInstanceUID", None) == sop_uid:
+                        if study_uid and getattr(ds, "StudyInstanceUID", None) != study_uid:
+                            continue
+                        if series_uid and getattr(ds, "SeriesInstanceUID", None) != series_uid:
+                            continue
+                        return {
+                            "sop_instance_uid": sop_uid,
+                            "study_instance_uid": study_uid,
+                            "series_instance_uid": series_uid,
+                            "storage_uri": f"file://{candidate.resolve().as_posix()}",
+                            "cached_representations": [],
+                        }
+                except Exception:
+                    continue
+        return None
+
     def get_instance_file(
         self,
         study_uid: Optional[str] = None,
@@ -357,34 +422,16 @@ class DicomWebService:
         actor: str = "dicomweb",
         test_id: Optional[str] = None,
     ) -> Optional[Path]:
-        """WADO-RS: Retrieve instance Part-10 file by querying Neo4j storage_uri first."""
+        """WADO-RS: Retrieve local instance Part-10 file Path (fixes legacy parsed.raw_path bug)."""
         target_path: Optional[Path] = None
-        storage_uri = graph_service.get_instance_storage_uri_sync(sop_uid, accessible_group_ids=accessible_group_ids)
-        if storage_uri:
-            parsed = media_service.parse_uri(storage_uri)
-            p = Path(parsed.raw_path)
-            if p.exists():
-                target_path = p
-
-        # Fallback: check configured local storage path directly (only when unconstrained/admin)
-        if not target_path and accessible_group_ids is None:
-            storage_path = self.get_storage_path()
-            dcm_file = storage_path / f"{sop_uid}.dcm"
-            if dcm_file.exists():
-                target_path = dcm_file
-            else:
-                for candidate in storage_path.glob("*.dcm"):
-                    try:
-                        ds = pydicom.dcmread(str(candidate), stop_before_pixels=True)
-                        if getattr(ds, "SOPInstanceUID", None) == sop_uid:
-                            if study_uid and getattr(ds, "StudyInstanceUID", None) != study_uid:
-                                continue
-                            if series_uid and getattr(ds, "SeriesInstanceUID", None) != series_uid:
-                                continue
-                            target_path = candidate
-                            break
-                    except Exception:
-                        continue
+        inst_info = self._find_instance_storage_info(
+            study_uid=study_uid,
+            series_uid=series_uid,
+            sop_uid=sop_uid,
+            accessible_group_ids=accessible_group_ids,
+        )
+        if inst_info and inst_info.get("storage_uri"):
+            target_path = self._resolve_local_path_if_exists(inst_info["storage_uri"])
 
         # Audit event recording
         if target_path and target_path.exists():
@@ -423,6 +470,408 @@ class DicomWebService:
 
         return target_path
 
+    def get_instance_dicom_bytes(
+        self,
+        study_uid: Optional[str] = None,
+        series_uid: Optional[str] = None,
+        sop_uid: str = "",
+        requested_transfer_syntax: Optional[str] = None,
+        accessible_group_ids: Optional[List[str]] = None,
+        actor_id: str = "service:dicomweb",
+        actor: str = "dicomweb",
+        test_id: Optional[str] = None,
+    ) -> Optional[bytes]:
+        """WADO-RS: Retrieve storage-agnostic Part-10 DICOM bytes, optionally transcoding to requested TS."""
+        inst_info = self._find_instance_storage_info(
+            study_uid=study_uid,
+            series_uid=series_uid,
+            sop_uid=sop_uid,
+            accessible_group_ids=accessible_group_ids,
+        )
+        if not inst_info or not inst_info.get("storage_uri"):
+            record_audit(
+                action=AuditAction.DICOMWEB_INSTANCE_RETRIEVED.value,
+                status_code=404,
+                status_message="Not Found",
+                severity="WARNING",
+                actor_id=actor_id,
+                actor=actor,
+                target_id=f"sop_instance:{sop_uid}",
+                target=sop_uid,
+                result="Instance not found",
+                details={"study_uid": study_uid, "series_uid": series_uid, "sop_uid": sop_uid},
+                test_id=test_id,
+            )
+            return None
+
+        storage_uri = inst_info["storage_uri"]
+        native_ts = inst_info.get("transfer_syntax_uid")
+        payload: Optional[bytes] = None
+
+        if requested_transfer_syntax and requested_transfer_syntax != "*" and requested_transfer_syntax != native_ts:
+            # Check cached DICOM_PART10 representations first
+            for rep in inst_info.get("cached_representations") or []:
+                if (
+                    rep
+                    and rep.get("representation_kind") == "DICOM_PART10"
+                    and str(rep.get("transfer_syntax_uid") or "") == requested_transfer_syntax
+                    and rep.get("storage_uri")
+                ):
+                    try:
+                        if media_service.exists_sync(rep["storage_uri"]):
+                            payload = media_service.read_sync(rep["storage_uri"])
+                            break
+                    except Exception:
+                        pass
+
+            if payload is None:
+                tc_res = request_transcode_dicom(
+                    {
+                        "sop_instance_uid": sop_uid,
+                        "target_transfer_syntax_uid": requested_transfer_syntax,
+                        "storage_uri": storage_uri,
+                        "series_node_id": inst_info.get("series_node_id"),
+                        "instance_node_id": inst_info.get("instance_node_id"),
+                        "test_id": test_id or inst_info.get("test_id"),
+                        "acted_by": actor,
+                    }
+                )
+                if tc_res.get("success") and tc_res.get("dataset") is not None:
+                    buf = io.BytesIO()
+                    tc_res["dataset"].save_as(buf, enforce_file_format=True)
+                    payload = buf.getvalue()
+        if payload is None:
+            payload = media_service.read_sync(storage_uri)
+
+        record_audit(
+            action=AuditAction.DICOMWEB_INSTANCE_RETRIEVED.value,
+            status_code=200,
+            status_message="OK",
+            severity="INFO",
+            actor_id=actor_id,
+            actor=actor,
+            target_id=f"sop_instance:{sop_uid}",
+            target=sop_uid,
+            result=f"Instance retrieved from {storage_uri}",
+            details={
+                "study_uid": study_uid,
+                "series_uid": series_uid,
+                "sop_uid": sop_uid,
+                "storage_uri": storage_uri,
+                "requested_transfer_syntax": requested_transfer_syntax,
+                "size_bytes": len(payload),
+            },
+            test_id=test_id,
+        )
+        return payload
+
+    def get_rendered_instance_jpeg(
+        self,
+        study_uid: Optional[str] = None,
+        series_uid: Optional[str] = None,
+        sop_uid: str = "",
+        frame: int = 1,
+        quality: Optional[int] = None,
+        rows: Optional[int] = None,
+        columns: Optional[int] = None,
+        window_center: Optional[float] = None,
+        window_width: Optional[float] = None,
+        window_shape: Optional[str] = None,
+        accessible_group_ids: Optional[List[str]] = None,
+        actor_id: str = "service:dicomweb",
+        actor: str = "dicomweb",
+        test_id: Optional[str] = None,
+    ) -> Optional[bytes]:
+        """WADO-RS / WADO-URI: Render or retrieve cached JPEG bytes for a specific SOP Instance frame."""
+        eff_quality = int(quality if quality is not None else getattr(self.settings, "DICOM_JPEG_QUALITY", 90))
+        inst_info = self._find_instance_storage_info(
+            study_uid=study_uid,
+            series_uid=series_uid,
+            sop_uid=sop_uid,
+            accessible_group_ids=accessible_group_ids,
+        )
+        if not inst_info or not inst_info.get("storage_uri"):
+            record_audit(
+                action=AuditAction.DICOMWEB_RENDERED_RETRIEVED.value,
+                status_code=404,
+                status_message="Not Found",
+                severity="WARNING",
+                actor_id=actor_id,
+                actor=actor,
+                target_id=f"sop_instance:{sop_uid}",
+                target=sop_uid,
+                result="Instance not found for JPEG rendering",
+                details={"study_uid": study_uid, "series_uid": series_uid, "sop_uid": sop_uid, "frame": frame},
+                test_id=test_id,
+            )
+            return None
+
+        tkey = build_wado_transform_key(
+            frame=frame,
+            quality=eff_quality,
+            rows=rows,
+            columns=columns,
+            window_center=window_center,
+            window_width=window_width,
+            window_shape=window_shape,
+            media_type="image/jpeg",
+        )
+
+        # Fast path: check cached_representations already returned from GraphService
+        jpeg_bytes: Optional[bytes] = None
+        cache_hit = False
+        for rep in inst_info.get("cached_representations") or []:
+            if rep and rep.get("transform_key") == tkey and rep.get("storage_uri"):
+                try:
+                    if media_service.exists_sync(rep["storage_uri"]):
+                        jpeg_bytes = media_service.read_sync(rep["storage_uri"])
+                        cache_hit = True
+                        break
+                except Exception:
+                    pass
+
+        if jpeg_bytes is None:
+            res = request_render_wado_jpeg(
+                {
+                    "sop_instance_uid": sop_uid,
+                    "storage_uri": inst_info["storage_uri"],
+                    "series_node_id": inst_info.get("series_node_id"),
+                    "instance_node_id": inst_info.get("instance_node_id"),
+                    "frame": frame,
+                    "quality": eff_quality,
+                    "rows": rows,
+                    "columns": columns,
+                    "window_center": window_center,
+                    "window_width": window_width,
+                    "window_shape": window_shape,
+                    "test_id": test_id or inst_info.get("test_id"),
+                    "acted_by": actor,
+                }
+            )
+            if not res.get("success") or not res.get("jpeg_bytes"):
+                err_msg = str(res.get("error") or "Failed to render JPEG")
+                if "out of range" in err_msg.lower() or "no pixeldata" in err_msg.lower():
+                    raise ValueError(err_msg)
+                return None
+            jpeg_bytes = res["jpeg_bytes"]
+            cache_hit = bool(res.get("cached"))
+
+        record_audit(
+            action=AuditAction.DICOMWEB_RENDERED_RETRIEVED.value,
+            status_code=200,
+            status_message="OK",
+            severity="INFO",
+            actor_id=actor_id,
+            actor=actor,
+            target_id=f"sop_instance:{sop_uid}",
+            target=sop_uid,
+            result=f"Rendered JPEG frame {frame} ({'cache hit' if cache_hit else 'rendered & cached'})",
+            details={
+                "study_uid": study_uid,
+                "series_uid": series_uid,
+                "sop_uid": sop_uid,
+                "frame": frame,
+                "quality": eff_quality,
+                "rows": rows,
+                "columns": columns,
+                "cache_hit": cache_hit,
+                "size_bytes": len(jpeg_bytes),
+            },
+            test_id=test_id,
+        )
+        return jpeg_bytes
+
+    def get_rendered_series_jpegs(
+        self,
+        study_uid: str,
+        series_uid: str,
+        quality: Optional[int] = None,
+        rows: Optional[int] = None,
+        columns: Optional[int] = None,
+        window_center: Optional[float] = None,
+        window_width: Optional[float] = None,
+        window_shape: Optional[str] = None,
+        accessible_group_ids: Optional[List[str]] = None,
+        actor_id: str = "service:dicomweb",
+        actor: str = "dicomweb",
+        test_id: Optional[str] = None,
+    ) -> List[bytes]:
+        """WADO-RS: Render or retrieve cached frame-1 JPEGs for all instances in a Series."""
+        uris = graph_service.get_series_storage_uris_sync(
+            study_uid, series_uid, accessible_group_ids=accessible_group_ids
+        )
+        jpegs: List[bytes] = []
+        for item in uris:
+            sop_uid = item.get("sop_instance_uid")
+            if not sop_uid:
+                continue
+            try:
+                jpg = self.get_rendered_instance_jpeg(
+                    study_uid=study_uid,
+                    series_uid=series_uid,
+                    sop_uid=sop_uid,
+                    frame=1,
+                    quality=quality,
+                    rows=rows,
+                    columns=columns,
+                    window_center=window_center,
+                    window_width=window_width,
+                    window_shape=window_shape,
+                    accessible_group_ids=accessible_group_ids,
+                    actor_id=actor_id,
+                    actor=actor,
+                    test_id=test_id,
+                )
+                if jpg:
+                    jpegs.append(jpg)
+            except Exception as err:
+                logger.warning("wado_series_render_skip_instance", sop_uid=sop_uid, error=str(err))
+        return jpegs
+
+    def get_rendered_study_jpegs(
+        self,
+        study_uid: str,
+        quality: Optional[int] = None,
+        rows: Optional[int] = None,
+        columns: Optional[int] = None,
+        window_center: Optional[float] = None,
+        window_width: Optional[float] = None,
+        window_shape: Optional[str] = None,
+        accessible_group_ids: Optional[List[str]] = None,
+        actor_id: str = "service:dicomweb",
+        actor: str = "dicomweb",
+        test_id: Optional[str] = None,
+    ) -> List[bytes]:
+        """WADO-RS: Render or retrieve cached frame-1 JPEGs for all instances in a Study."""
+        uris = graph_service.get_study_storage_uris_sync(study_uid, accessible_group_ids=accessible_group_ids)
+        jpegs: List[bytes] = []
+        for item in uris:
+            sop_uid = item.get("sop_instance_uid")
+            if not sop_uid:
+                continue
+            try:
+                jpg = self.get_rendered_instance_jpeg(
+                    study_uid=study_uid,
+                    series_uid=None,
+                    sop_uid=sop_uid,
+                    frame=1,
+                    quality=quality,
+                    rows=rows,
+                    columns=columns,
+                    window_center=window_center,
+                    window_width=window_width,
+                    window_shape=window_shape,
+                    accessible_group_ids=accessible_group_ids,
+                    actor_id=actor_id,
+                    actor=actor,
+                    test_id=test_id,
+                )
+                if jpg:
+                    jpegs.append(jpg)
+            except Exception as err:
+                logger.warning("wado_study_render_skip_instance", sop_uid=sop_uid, error=str(err))
+        return jpegs
+
+    def get_series_payloads(
+        self,
+        study_uid: str,
+        series_uid: str,
+        accessible_group_ids: Optional[List[str]] = None,
+        actor_id: str = "service:dicomweb",
+        actor: str = "dicomweb",
+        test_id: Optional[str] = None,
+    ) -> List[bytes]:
+        """WADO-RS: Retrieve all storage-agnostic Part-10 DICOM payloads for a Series."""
+        uris = graph_service.get_series_storage_uris_sync(
+            study_uid, series_uid, accessible_group_ids=accessible_group_ids
+        )
+        payloads: List[bytes] = []
+        for item in uris:
+            uri = item.get("storage_uri")
+            if uri:
+                try:
+                    if media_service.exists_sync(uri):
+                        payloads.append(media_service.read_sync(uri))
+                except Exception as err:
+                    logger.warning("wado_series_read_failed", uri=uri, error=str(err))
+
+        if not payloads and accessible_group_ids is None:
+            storage_path = self.get_storage_path()
+            for candidate in storage_path.glob("*.dcm"):
+                try:
+                    ds = pydicom.dcmread(str(candidate), stop_before_pixels=True)
+                    if (
+                        getattr(ds, "StudyInstanceUID", None) == study_uid
+                        and getattr(ds, "SeriesInstanceUID", None) == series_uid
+                    ):
+                        payloads.append(candidate.read_bytes())
+                except Exception:
+                    continue
+
+        record_audit(
+            action=AuditAction.DICOMWEB_SERIES_RETRIEVED.value,
+            status_code=200 if payloads else 404,
+            status_message="OK" if payloads else "Not Found",
+            severity="INFO" if payloads else "WARNING",
+            actor_id=actor_id,
+            actor=actor,
+            target_id=f"series:{series_uid}",
+            target=series_uid,
+            result=(
+                f"Retrieved {len(payloads)} files for series" if payloads else "Series not found or contains no files"
+            ),
+            details={"study_uid": study_uid, "series_uid": series_uid, "count": len(payloads)},
+            test_id=test_id,
+        )
+        return payloads
+
+    def get_study_payloads(
+        self,
+        study_uid: str,
+        accessible_group_ids: Optional[List[str]] = None,
+        actor_id: str = "service:dicomweb",
+        actor: str = "dicomweb",
+        test_id: Optional[str] = None,
+    ) -> List[bytes]:
+        """WADO-RS: Retrieve all storage-agnostic Part-10 DICOM payloads for a Study."""
+        uris = graph_service.get_study_storage_uris_sync(study_uid, accessible_group_ids=accessible_group_ids)
+        payloads: List[bytes] = []
+        for item in uris:
+            uri = item.get("storage_uri")
+            if uri:
+                try:
+                    if media_service.exists_sync(uri):
+                        payloads.append(media_service.read_sync(uri))
+                except Exception as err:
+                    logger.warning("wado_study_read_failed", uri=uri, error=str(err))
+
+        if not payloads and accessible_group_ids is None:
+            storage_path = self.get_storage_path()
+            for candidate in storage_path.glob("*.dcm"):
+                try:
+                    ds = pydicom.dcmread(str(candidate), stop_before_pixels=True)
+                    if getattr(ds, "StudyInstanceUID", None) == study_uid:
+                        payloads.append(candidate.read_bytes())
+                except Exception:
+                    continue
+
+        record_audit(
+            action=AuditAction.DICOMWEB_STUDY_RETRIEVED.value,
+            status_code=200 if payloads else 404,
+            status_message="OK" if payloads else "Not Found",
+            severity="INFO" if payloads else "WARNING",
+            actor_id=actor_id,
+            actor=actor,
+            target_id=f"study:{study_uid}",
+            target=study_uid,
+            result=(
+                f"Retrieved {len(payloads)} files for study" if payloads else "Study not found or contains no files"
+            ),
+            details={"study_uid": study_uid, "count": len(payloads)},
+            test_id=test_id,
+        )
+        return payloads
+
     def get_series_files(
         self,
         study_uid: str,
@@ -432,7 +881,7 @@ class DicomWebService:
         actor: str = "dicomweb",
         test_id: Optional[str] = None,
     ) -> List[Path]:
-        """WADO-RS: Retrieve all instance Part-10 files for a series."""
+        """WADO-RS: Retrieve local instance Part-10 file Paths for a series."""
         uris = graph_service.get_series_storage_uris_sync(
             study_uid, series_uid, accessible_group_ids=accessible_group_ids
         )
@@ -440,12 +889,10 @@ class DicomWebService:
         for item in uris:
             uri = item.get("storage_uri")
             if uri:
-                parsed = media_service.parse_uri(uri)
-                p = Path(parsed.raw_path)
-                if p.exists():
+                p = self._resolve_local_path_if_exists(uri)
+                if p:
                     files.append(p)
         if not files and accessible_group_ids is None:
-            # Fallback to filesystem scan
             storage_path = self.get_storage_path()
             for candidate in storage_path.glob("*.dcm"):
                 try:
@@ -458,7 +905,6 @@ class DicomWebService:
                 except Exception:
                     continue
 
-        # Audit event recording
         record_audit(
             action=AuditAction.DICOMWEB_SERIES_RETRIEVED.value,
             status_code=200 if files else 404,
@@ -472,7 +918,6 @@ class DicomWebService:
             details={"study_uid": study_uid, "series_uid": series_uid, "count": len(files)},
             test_id=test_id,
         )
-
         return files
 
     def get_study_files(
@@ -483,18 +928,16 @@ class DicomWebService:
         actor: str = "dicomweb",
         test_id: Optional[str] = None,
     ) -> List[Path]:
-        """WADO-RS: Retrieve all instance Part-10 files for a study."""
+        """WADO-RS: Retrieve local instance Part-10 file Paths for a study."""
         uris = graph_service.get_study_storage_uris_sync(study_uid, accessible_group_ids=accessible_group_ids)
         files: List[Path] = []
         for item in uris:
             uri = item.get("storage_uri")
             if uri:
-                parsed = media_service.parse_uri(uri)
-                p = Path(parsed.raw_path)
-                if p.exists():
+                p = self._resolve_local_path_if_exists(uri)
+                if p:
                     files.append(p)
         if not files and accessible_group_ids is None:
-            # Fallback to filesystem scan
             storage_path = self.get_storage_path()
             for candidate in storage_path.glob("*.dcm"):
                 try:
@@ -504,7 +947,6 @@ class DicomWebService:
                 except Exception:
                     continue
 
-        # Audit event recording
         record_audit(
             action=AuditAction.DICOMWEB_STUDY_RETRIEVED.value,
             status_code=200 if files else 404,
@@ -518,7 +960,6 @@ class DicomWebService:
             details={"study_uid": study_uid, "count": len(files)},
             test_id=test_id,
         )
-
         return files
 
 

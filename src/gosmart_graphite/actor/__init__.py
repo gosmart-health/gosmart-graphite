@@ -8,6 +8,11 @@ from gosmart_graphite.actor.embedding_actor import (
 )
 from gosmart_graphite.actor.fhir_actor import FhirActor, get_fhir_actor, notify_fhir, stop_fhir_actor
 from gosmart_graphite.actor.store_scu_actor import DicomStoreScuActor, get_store_scu_actor, stop_store_scu_actor
+from gosmart_graphite.actor.transcode_actor import (
+    DicomTranscodeActor,
+    get_transcode_actor,
+    stop_transcode_actor,
+)
 
 __all__ = [
     "DicomIngestionActor",
@@ -20,6 +25,9 @@ __all__ = [
     "DicomStoreScuActor",
     "get_store_scu_actor",
     "stop_store_scu_actor",
+    "DicomTranscodeActor",
+    "get_transcode_actor",
+    "stop_transcode_actor",
     "FhirActor",
     "get_fhir_actor",
     "stop_fhir_actor",

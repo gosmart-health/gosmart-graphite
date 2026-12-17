@@ -6,7 +6,7 @@ from typing import Optional, Union
 
 import pydicom
 from pydicom.dataset import Dataset, FileDataset, FileMetaDataset
-from pydicom.uid import ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
+from pydicom.uid import UID, ExplicitVRLittleEndian, SecondaryCaptureImageStorage, generate_uid
 
 from gosmart_graphite.core.config import Settings, get_settings
 from gosmart_graphite.model.dicom import DicomHierarchy, InstanceModel, PatientModel, SeriesModel, StudyModel
@@ -99,14 +99,51 @@ class DicomService:
             except ValueError, TypeError:
                 pass
         transfer_syntax = getattr(ds.file_meta, "TransferSyntaxUID", None) if hasattr(ds, "file_meta") else None
+        transfer_syntax_uid = str(transfer_syntax) if transfer_syntax else None
+        transfer_syntax_name: Optional[str] = None
+        if transfer_syntax_uid:
+            try:
+                transfer_syntax_name = str(UID(transfer_syntax_uid).name)
+            except Exception:
+                transfer_syntax_name = transfer_syntax_uid
+
+        def _safe_int(attr_name: str) -> Optional[int]:
+            val = getattr(ds, attr_name, None)
+            if val is None or val == "":
+                return None
+            try:
+                return int(val)
+            except ValueError, TypeError:
+                return None
+
+        photometric_raw = getattr(ds, "PhotometricInterpretation", None)
+        photometric_interpretation = str(photometric_raw).strip() if photometric_raw else None
+        samples_per_pixel = _safe_int("SamplesPerPixel")
+        bits_allocated = _safe_int("BitsAllocated")
+        bits_stored = _safe_int("BitsStored")
+        pixel_representation = _safe_int("PixelRepresentation")
+        number_of_frames = _safe_int("NumberOfFrames")
+        if number_of_frames is None and ("PixelData" in ds or "FloatPixelData" in ds or "DoubleFloatPixelData" in ds):
+            number_of_frames = 1
+        rows = _safe_int("Rows")
+        columns = _safe_int("Columns")
 
         instance = InstanceModel(
             sop_instance_uid=sop_instance_uid,
             sop_class_uid=sop_class_uid,
             instance_number=instance_number,
-            transfer_syntax_uid=str(transfer_syntax) if transfer_syntax else None,
+            transfer_syntax_uid=transfer_syntax_uid,
+            transfer_syntax_name=transfer_syntax_name,
             storage_uri=storage_uri,
             file_size_bytes=file_size,
+            photometric_interpretation=photometric_interpretation,
+            samples_per_pixel=samples_per_pixel,
+            bits_allocated=bits_allocated,
+            bits_stored=bits_stored,
+            pixel_representation=pixel_representation,
+            number_of_frames=number_of_frames,
+            rows=rows,
+            columns=columns,
             source=source,
             source_identity=source_identity,
             destination=destination,

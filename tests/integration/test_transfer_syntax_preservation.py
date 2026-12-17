@@ -282,8 +282,10 @@ def test_transfer_syntax_c_store_to_c_move_preservation(ts_preservation_env):
         dest_server.shutdown()
 
 
-def test_compressed_syntax_transcoding_protection(ts_preservation_env):
-    """Verify pynetdicom rejects converting compressed data if peer only accepts uncompressed syntax."""
+def test_compressed_syntax_transcoding_to_uncompressed_peer(ts_preservation_env):
+    """Verify compressed MR dataset is losslessly decompressed when peer only accepts Explicit VR Little Endian."""
+    import numpy as np
+
     port = ts_preservation_env["port"]
     scp_aet = ts_preservation_env["ae_title"]
     test_id = ts_preservation_env["test_id"]
@@ -291,6 +293,7 @@ def test_compressed_syntax_transcoding_protection(ts_preservation_env):
     raw_ds = _clone_asset_for_test(test_id)
     orig_ts = raw_ds.file_meta.TransferSyntaxUID
     assert orig_ts.is_compressed, "Test asset must be a compressed transfer syntax"
+    expected_pixels = raw_ds.pixel_array.copy()
     sop_uid = str(raw_ds.SOPInstanceUID)
     study_uid = str(raw_ds.StudyInstanceUID)
 
@@ -317,7 +320,9 @@ def test_compressed_syntax_transcoding_protection(ts_preservation_env):
     received_move = []
 
     def handle_move_store(event):
-        received_move.append(event.dataset)
+        ds_rx = event.dataset
+        ds_rx.file_meta = event.file_meta
+        received_move.append((event.context.transfer_syntax, ds_rx))
         return 0x0000
 
     dest_aet = f"DST_{uuid.uuid4().hex[:8].upper()}"
@@ -356,11 +361,11 @@ def test_compressed_syntax_transcoding_protection(ts_preservation_env):
         responses = list(move_assoc.send_c_move(move_ds, dest_aet, StudyRootQueryRetrieveInformationModelMove))
         move_assoc.release()
 
-        # The C-MOVE operation must report sub-operation failure (0xA702 or warning 0xB000)
         final_status, _ = responses[-1]
-        assert final_status.Status in (0xA702, 0xB000)
-        # Verify no corrupt/coerced dataset was delivered to destination
-        assert len(received_move) == 0
+        assert final_status.Status == 0x0000, f"Expected 0x0000 Success, got {hex(final_status.Status)}"
+        assert len(received_move) == 1
+        assert received_move[0][0] == ExplicitVRLittleEndian
+        assert np.array_equal(received_move[0][1].pixel_array, expected_pixels)
     finally:
         dest_server.shutdown()
 

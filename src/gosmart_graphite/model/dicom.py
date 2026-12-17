@@ -42,8 +42,17 @@ class InstanceModel(BaseModel):
     sop_class_uid: Optional[str] = Field(None, description="SOP Class UID (0008,0016)")
     instance_number: Optional[int] = Field(None, description="Instance Number (0020,0013)")
     transfer_syntax_uid: Optional[str] = Field(None, description="Transfer Syntax UID (0002,0010)")
+    transfer_syntax_name: Optional[str] = Field(None, description="Human-readable Transfer Syntax Name")
     storage_uri: Optional[str] = Field(None, description="URI where the raw DICOM file is persisted")
     file_size_bytes: Optional[int] = Field(None, description="File size in bytes")
+    photometric_interpretation: Optional[str] = Field(None, description="Photometric Interpretation (0028,0004)")
+    samples_per_pixel: Optional[int] = Field(None, description="Samples per Pixel (0028,0002)")
+    bits_allocated: Optional[int] = Field(None, description="Bits Allocated (0028,0100)")
+    bits_stored: Optional[int] = Field(None, description="Bits Stored (0028,0101)")
+    pixel_representation: Optional[int] = Field(None, description="Pixel Representation (0028,0103)")
+    number_of_frames: Optional[int] = Field(None, description="Number of Frames (0028,0008)")
+    rows: Optional[int] = Field(None, description="Image Rows (0028,0010)")
+    columns: Optional[int] = Field(None, description="Image Columns (0028,0011)")
     source: Optional[str] = Field(None, description="Ingestion stream source: dimse:<ip>, stow:<ip>, file:<path>")
     source_identity: Optional[str] = Field(
         None, description="Identity of stream sender: ae:<AE_title> or user:<user_id>"
@@ -117,8 +126,17 @@ class DicomHierarchy(BaseModel):
             sop_class_uid=self.instance.sop_class_uid,
             instance_number=self.instance.instance_number,
             transfer_syntax_uid=self.instance.transfer_syntax_uid,
+            transfer_syntax_name=self.instance.transfer_syntax_name,
             storage_uri=self.instance.storage_uri,
             file_size_bytes=self.instance.file_size_bytes,
+            photometric_interpretation=self.instance.photometric_interpretation,
+            samples_per_pixel=self.instance.samples_per_pixel,
+            bits_allocated=self.instance.bits_allocated,
+            bits_stored=self.instance.bits_stored,
+            pixel_representation=self.instance.pixel_representation,
+            number_of_frames=self.instance.number_of_frames,
+            rows=self.instance.rows,
+            columns=self.instance.columns,
             Source=self.instance.source,
             SourceIdentity=self.instance.source_identity,
             Destination=self.instance.destination,
@@ -157,6 +175,9 @@ class DicomHierarchy(BaseModel):
         r_instance = HasInstanceRelation(
             start_node_id=series_node.id,
             end_node_id=instance_node.id,
+            transfer_syntax_uid=self.instance.transfer_syntax_uid,
+            transfer_syntax_name=self.instance.transfer_syntax_name,
+            storage_uri=self.instance.storage_uri,
             test_id=self.test_id,
             ActedBy=self.acted_by,
             ExpiresAt=self.expires_at,

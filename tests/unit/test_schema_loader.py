@@ -49,7 +49,7 @@ def test_load_schema_statements_complete_coverage_and_ordering() -> None:
 
     assert len(by_file["system_schema.cypher"]) == 10
     assert len(by_file["config_schema.cypher"]) == 12
-    assert len(by_file["dicom_schema.cypher"]) == 8
+    assert len(by_file["dicom_schema.cypher"]) == 12
     assert by_file["fhir_schema.cypher"] == list(FHIR_ALL_SCHEMA_DDL)
     assert len(by_file["embedding_schema.cypher"]) == 7
 
@@ -60,6 +60,8 @@ def test_load_schema_statements_complete_coverage_and_ordering() -> None:
     assert any("FOR ()-[r:NOT_SERVES]-() ON (r.id)" in s for s in by_file["config_schema.cypher"])
     assert any("FOR (l:LLM_Config) REQUIRE l.id IS UNIQUE" in s for s in by_file["config_schema.cypher"])
     assert any("FOR (i:Instance) REQUIRE i.sop_instance_uid IS UNIQUE" in s for s in by_file["dicom_schema.cypher"])
+    assert any("FOR ()-[r:HAS_REPRESENTATION]-() REQUIRE r.id IS UNIQUE" in s for s in by_file["dicom_schema.cypher"])
+    assert any("FOR ()-[r:HAS_REPRESENTATION]-() ON (r.transform_key)" in s for s in by_file["dicom_schema.cypher"])
     assert any("FOR (e:Embedding) REQUIRE e.id IS UNIQUE" in s for s in by_file["embedding_schema.cypher"])
     assert any("FOR (e:Embedding) ON (e.test_id)" in s for s in by_file["embedding_schema.cypher"])
     assert any("FOR (e:Embedding) ON (e.modelTag)" in s for s in by_file["embedding_schema.cypher"])

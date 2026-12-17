@@ -71,10 +71,15 @@ The server supports negotiation and transmission across all standard uncompresse
 | **Explicit VR Little Endian** (Default Transfer Syntax) | `1.2.840.10008.1.2.1` | SCP / SCU |
 | **Implicit VR Little Endian** (Default Fallback) | `1.2.840.10008.1.2` | SCP / SCU |
 | **Deflated Explicit VR Little Endian** | `1.2.840.10008.1.2.1.99` | SCP / SCU |
-| **JPEG Baseline (Process 1)** | `1.2.840.10008.1.2.4.50` | SCP / SCU |
-| **JPEG 2000 Image Compression (Lossless Only)** | `1.2.840.10008.1.2.4.90` | SCP / SCU |
-| **JPEG 2000 Image Compression** (Lossy) | `1.2.840.10008.1.2.4.91` | SCP / SCU |
+| **JPEG Baseline (Process 1)** | `1.2.840.10008.1.2.4.50` | SCP / SCU (Preferred for Color Ultrasound) |
+| **JPEG 2000 Image Compression (Lossless Only)** | `1.2.840.10008.1.2.4.90` | SCP / SCU (Preferred for Monochrome Images) |
+| **JPEG 2000 Image Compression** (Lossy) | `1.2.840.10008.1.2.4.91` | SCP (Accepted if proposed; never selected as preferred transcode target) |
 | **RLE Lossless** | `1.2.840.10008.1.2.5` | SCP / SCU |
+
+!!! note "On-Demand Transcoding & Graph Representation Caching"
+    - **Monochrome Images** (`MONOCHROME1`, `MONOCHROME2`): Outbound `C-MOVE`, `C-GET`, and `DicomStoreScuActor` transfers prefer **JPEG 2000 Lossless Only (`1.2.840.10008.1.2.4.90`)**, falling back to the native stored transfer syntax and uncompressed Little Endian (never transcoding to lossy `.91`).
+    - **Color Ultrasound** (`Modality = US` with `RGB`, `YBR_FULL*`, or `PALETTE COLOR`): Transfers prefer **JPEG Baseline Process 1 (`1.2.840.10008.1.2.4.50`)**, falling back to native syntax and uncompressed Little Endian.
+    - **Graph Caching (`:HAS_REPRESENTATION`)**: Transcoded DICOM Part-10 objects and WADO-RS `/rendered` JPEG images are persisted in storage under `{storage_root}/cache/` and indexed via deterministic `(:Series)-[:HAS_REPRESENTATION]->(:Instance)` edges carrying `transfer_syntax_uid`, `transfer_syntax_name`, and WADO transformation parameters so repeat requests are served without re-conversion.
 
 ## 2. Networking & Application Data Flow
 

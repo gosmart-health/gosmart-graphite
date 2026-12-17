@@ -12,10 +12,13 @@ from starlette.types import Receive, Scope, Send
 from gosmart_graphite.actor import (
     get_audit_actor,
     get_dicom_actor,
+    get_transcode_actor,
     stop_audit_actor,
     stop_dicom_actor,
     stop_embedding_actor,
     stop_fhir_actor,
+    stop_store_scu_actor,
+    stop_transcode_actor,
 )
 from gosmart_graphite.api.v1.router import api_v1_router
 from gosmart_graphite.core.config import get_settings
@@ -86,6 +89,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("audit_actor_started", actor_urn=audit_actor_ref.actor_urn)
     actor_ref = get_dicom_actor()
     logger.info("dicom_actor_started", actor_urn=actor_ref.actor_urn)
+    transcode_actor_ref = get_transcode_actor()
+    logger.info("transcode_actor_started", actor_urn=transcode_actor_ref.actor_urn)
 
     # Bootstrap initial Platform Administrator if configured
     try:
@@ -140,6 +145,8 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception as e:
             logger.warning("dicom_scp_stop_failed", error=str(e))
     stop_dicom_actor()
+    stop_transcode_actor()
+    stop_store_scu_actor()
     stop_fhir_actor()
     stop_embedding_actor()
     stop_audit_actor()

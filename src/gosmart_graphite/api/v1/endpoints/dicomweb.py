@@ -1,14 +1,14 @@
 import email
 import io
 import json
+import re
 import uuid
 from email import policy
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pydicom
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
 
 from gosmart_graphite.actor.audit_actor import record_audit
 from gosmart_graphite.actor.dicom_ingestion_actor import get_dicom_actor
@@ -83,23 +83,70 @@ def _extract_dicom_payloads(content_type: str, body: bytes) -> List[bytes]:
     return [body]
 
 
-def _build_multipart_dicom_response(files: List[Path]) -> Response:
-    """Format multiple DICOM Part-10 files into a standard PS 3.18 multipart/related response."""
+def _build_multipart_response(payloads: List[bytes], item_media_type: str = "application/dicom") -> Response:
+    """Format multiple binary payloads into a standard PS 3.18 multipart/related response."""
     boundary = "DICOM_MULTIPART_BOUNDARY"
     parts = []
-    for f in files:
-        content = f.read_bytes()
+    for content in payloads:
         parts.append(
             b"--" + boundary.encode() + b"\r\n"
-            b"Content-Type: application/dicom\r\n"
+            b"Content-Type: " + item_media_type.encode() + b"\r\n"
             b"Content-Length: " + str(len(content)).encode() + b"\r\n\r\n" + content + b"\r\n"
         )
     body = b"".join(parts) + b"--" + boundary.encode() + b"--\r\n"
     return Response(
         content=body,
-        media_type=f'multipart/related; type="application/dicom"; boundary={boundary}',
+        media_type=f'multipart/related; type="{item_media_type}"; boundary={boundary}',
         status_code=200,
     )
+
+
+def _build_multipart_dicom_response(files: List[Path]) -> Response:
+    """Backward-compatible wrapper formatting Path objects into multipart/related application/dicom."""
+    return _build_multipart_response([f.read_bytes() for f in files], item_media_type="application/dicom")
+
+
+def _parse_viewport_params(
+    viewport: Optional[str],
+    rows: Optional[int],
+    columns: Optional[int],
+) -> Tuple[Optional[int], Optional[int]]:
+    """Parse PS 3.18 viewport=vw,vh parameter alongside explicit rows/columns query params."""
+    eff_rows = rows
+    eff_cols = columns
+    if viewport:
+        parts = [p.strip() for p in viewport.split(",")]
+        try:
+            if len(parts) >= 2:
+                if eff_cols is None and parts[0]:
+                    eff_cols = int(parts[0])
+                if eff_rows is None and parts[1]:
+                    eff_rows = int(parts[1])
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=f"Invalid viewport parameter: {viewport}") from err
+    return eff_rows, eff_cols
+
+
+def _parse_window_param(window: Optional[str]) -> Tuple[Optional[float], Optional[float], Optional[str]]:
+    """Parse PS 3.18 window=center,width[,shape] parameter."""
+    if not window:
+        return None, None, None
+    parts = [p.strip() for p in window.split(",")]
+    if len(parts) < 2:
+        raise HTTPException(status_code=400, detail=f"Invalid window parameter: {window}")
+    try:
+        wc = float(parts[0])
+        ww = float(parts[1])
+        ws = parts[2].upper() if len(parts) >= 3 and parts[2] else None
+        return wc, ww, ws
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=f"Invalid window parameter: {window}") from err
+
+
+def _extract_accept_transfer_syntax(accept_header: str) -> Optional[str]:
+    """Extract transfer-syntax=<uid> parameter from an HTTP Accept header if present."""
+    match = re.search(r'transfer-syntax\s*=\s*"?([0-9.]+|\*)"?', accept_header, flags=re.IGNORECASE)
+    return match.group(1) if match else None
 
 
 # -----------------------------------------------------------------------------
@@ -208,6 +255,186 @@ async def qido_search_instances(
 # -----------------------------------------------------------------------------
 
 
+@router.get("/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/rendered")
+async def wado_get_instance_rendered(
+    request: Request,
+    study_uid: str,
+    series_uid: str,
+    sop_uid: str,
+    quality: Optional[int] = Query(None, ge=1, le=100),
+    rows: Optional[int] = Query(None, ge=1),
+    columns: Optional[int] = Query(None, ge=1),
+    viewport: Optional[str] = Query(None),
+    window: Optional[str] = Query(None),
+    frame: int = Query(1, ge=1),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    group_context: Optional[Dict[str, Any]] = Depends(get_current_group_context),
+):
+    """WADO-RS: Retrieve rendered JPEG image for a single DICOM SOP Instance (cached in graph)."""
+    actor_id, actor, test_id = _get_actor_context(request)
+    accessible_group_ids = await _resolve_accessible_group_ids(current_user, group_context)
+    eff_rows, eff_cols = _parse_viewport_params(viewport, rows, columns)
+    wc, ww, ws = _parse_window_param(window)
+
+    try:
+        jpeg_bytes = dicomweb_service.get_rendered_instance_jpeg(
+            study_uid=study_uid,
+            series_uid=series_uid,
+            sop_uid=sop_uid,
+            frame=frame,
+            quality=quality,
+            rows=eff_rows,
+            columns=eff_cols,
+            window_center=wc,
+            window_width=ww,
+            window_shape=ws,
+            accessible_group_ids=accessible_group_ids,
+            actor_id=actor_id,
+            actor=actor,
+            test_id=test_id,
+        )
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=str(err)) from err
+
+    if not jpeg_bytes:
+        raise HTTPException(status_code=404, detail="Instance not found or could not be rendered")
+
+    return Response(content=jpeg_bytes, media_type="image/jpeg", status_code=200)
+
+
+@router.get("/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/{frame_list}/rendered")
+async def wado_get_frames_rendered(
+    request: Request,
+    study_uid: str,
+    series_uid: str,
+    sop_uid: str,
+    frame_list: str,
+    quality: Optional[int] = Query(None, ge=1, le=100),
+    rows: Optional[int] = Query(None, ge=1),
+    columns: Optional[int] = Query(None, ge=1),
+    viewport: Optional[str] = Query(None),
+    window: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    group_context: Optional[Dict[str, Any]] = Depends(get_current_group_context),
+):
+    """WADO-RS: Retrieve one or more rendered JPEG frames (1-based comma-separated frame list)."""
+    try:
+        frames = [int(f.strip()) for f in frame_list.split(",") if f.strip()]
+        if not frames or any(f < 1 for f in frames):
+            raise ValueError("Frame numbers must be >= 1")
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail=f"Invalid frame list: {frame_list}") from err
+
+    actor_id, actor, test_id = _get_actor_context(request)
+    accessible_group_ids = await _resolve_accessible_group_ids(current_user, group_context)
+    eff_rows, eff_cols = _parse_viewport_params(viewport, rows, columns)
+    wc, ww, ws = _parse_window_param(window)
+
+    rendered_frames: List[bytes] = []
+    for frame_num in frames:
+        try:
+            jpg = dicomweb_service.get_rendered_instance_jpeg(
+                study_uid=study_uid,
+                series_uid=series_uid,
+                sop_uid=sop_uid,
+                frame=frame_num,
+                quality=quality,
+                rows=eff_rows,
+                columns=eff_cols,
+                window_center=wc,
+                window_width=ww,
+                window_shape=ws,
+                accessible_group_ids=accessible_group_ids,
+                actor_id=actor_id,
+                actor=actor,
+                test_id=test_id,
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        if not jpg:
+            raise HTTPException(status_code=404, detail=f"Instance or frame {frame_num} not found")
+        rendered_frames.append(jpg)
+
+    accept = request.headers.get("accept", "").lower()
+    if len(rendered_frames) == 1 and "multipart/related" not in accept:
+        return Response(content=rendered_frames[0], media_type="image/jpeg", status_code=200)
+    return _build_multipart_response(rendered_frames, item_media_type="image/jpeg")
+
+
+@router.get("/studies/{study_uid}/series/{series_uid}/rendered")
+async def wado_get_series_rendered(
+    request: Request,
+    study_uid: str,
+    series_uid: str,
+    quality: Optional[int] = Query(None, ge=1, le=100),
+    rows: Optional[int] = Query(None, ge=1),
+    columns: Optional[int] = Query(None, ge=1),
+    viewport: Optional[str] = Query(None),
+    window: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    group_context: Optional[Dict[str, Any]] = Depends(get_current_group_context),
+):
+    """WADO-RS: Retrieve rendered JPEG images for all instances in a Series as multipart/related."""
+    actor_id, actor, test_id = _get_actor_context(request)
+    accessible_group_ids = await _resolve_accessible_group_ids(current_user, group_context)
+    eff_rows, eff_cols = _parse_viewport_params(viewport, rows, columns)
+    wc, ww, ws = _parse_window_param(window)
+
+    jpegs = dicomweb_service.get_rendered_series_jpegs(
+        study_uid=study_uid,
+        series_uid=series_uid,
+        quality=quality,
+        rows=eff_rows,
+        columns=eff_cols,
+        window_center=wc,
+        window_width=ww,
+        window_shape=ws,
+        accessible_group_ids=accessible_group_ids,
+        actor_id=actor_id,
+        actor=actor,
+        test_id=test_id,
+    )
+    if not jpegs:
+        raise HTTPException(status_code=404, detail="Series not found or contains no renderable instances")
+    return _build_multipart_response(jpegs, item_media_type="image/jpeg")
+
+
+@router.get("/studies/{study_uid}/rendered")
+async def wado_get_study_rendered(
+    request: Request,
+    study_uid: str,
+    quality: Optional[int] = Query(None, ge=1, le=100),
+    rows: Optional[int] = Query(None, ge=1),
+    columns: Optional[int] = Query(None, ge=1),
+    viewport: Optional[str] = Query(None),
+    window: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    group_context: Optional[Dict[str, Any]] = Depends(get_current_group_context),
+):
+    """WADO-RS: Retrieve rendered JPEG images for all instances in a Study as multipart/related."""
+    actor_id, actor, test_id = _get_actor_context(request)
+    accessible_group_ids = await _resolve_accessible_group_ids(current_user, group_context)
+    eff_rows, eff_cols = _parse_viewport_params(viewport, rows, columns)
+    wc, ww, ws = _parse_window_param(window)
+
+    jpegs = dicomweb_service.get_rendered_study_jpegs(
+        study_uid=study_uid,
+        quality=quality,
+        rows=eff_rows,
+        columns=eff_cols,
+        window_center=wc,
+        window_width=ww,
+        window_shape=ws,
+        accessible_group_ids=accessible_group_ids,
+        actor_id=actor_id,
+        actor=actor,
+        test_id=test_id,
+    )
+    if not jpegs:
+        raise HTTPException(status_code=404, detail="Study not found or contains no renderable instances")
+    return _build_multipart_response(jpegs, item_media_type="image/jpeg")
+
+
 @router.get("/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}")
 async def wado_get_instance(
     request: Request,
@@ -217,25 +444,47 @@ async def wado_get_instance(
     current_user: Dict[str, Any] = Depends(get_current_user),
     group_context: Optional[Dict[str, Any]] = Depends(get_current_group_context),
 ):
-    """WADO-RS: Retrieve single DICOM SOP Instance."""
+    """WADO-RS: Retrieve single DICOM SOP Instance (supports Accept: image/jpeg and transfer-syntax negotiation)."""
     actor_id, actor, test_id = _get_actor_context(request)
     accessible_group_ids = await _resolve_accessible_group_ids(current_user, group_context)
-    file_path = dicomweb_service.get_instance_file(
-        study_uid,
-        series_uid,
-        sop_uid,
+    accept = request.headers.get("accept", "").lower()
+
+    if "image/jpeg" in accept and "application/dicom" not in accept:
+        try:
+            jpeg_bytes = dicomweb_service.get_rendered_instance_jpeg(
+                study_uid=study_uid,
+                series_uid=series_uid,
+                sop_uid=sop_uid,
+                accessible_group_ids=accessible_group_ids,
+                actor_id=actor_id,
+                actor=actor,
+                test_id=test_id,
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        if not jpeg_bytes:
+            raise HTTPException(status_code=404, detail="Instance not found")
+        return Response(content=jpeg_bytes, media_type="image/jpeg", status_code=200)
+
+    requested_ts = _extract_accept_transfer_syntax(request.headers.get("accept", ""))
+    dicom_bytes = dicomweb_service.get_instance_dicom_bytes(
+        study_uid=study_uid,
+        series_uid=series_uid,
+        sop_uid=sop_uid,
+        requested_transfer_syntax=requested_ts,
         accessible_group_ids=accessible_group_ids,
         actor_id=actor_id,
         actor=actor,
         test_id=test_id,
     )
-    if not file_path or not file_path.exists():
+    if not dicom_bytes:
         raise HTTPException(status_code=404, detail="Instance not found")
 
-    return FileResponse(
-        path=str(file_path),
+    return Response(
+        content=dicom_bytes,
         media_type="application/dicom",
-        filename=f"{sop_uid}.dcm",
+        headers={"Content-Disposition": f'attachment; filename="{sop_uid}.dcm"'},
+        status_code=200,
     )
 
 
@@ -250,7 +499,7 @@ async def wado_get_series(
     """WADO-RS: Retrieve all DICOM SOP Instances for a Series as multipart/related."""
     actor_id, actor, test_id = _get_actor_context(request)
     accessible_group_ids = await _resolve_accessible_group_ids(current_user, group_context)
-    files = dicomweb_service.get_series_files(
+    payloads = dicomweb_service.get_series_payloads(
         study_uid,
         series_uid,
         accessible_group_ids=accessible_group_ids,
@@ -258,9 +507,9 @@ async def wado_get_series(
         actor=actor,
         test_id=test_id,
     )
-    if not files:
+    if not payloads:
         raise HTTPException(status_code=404, detail="Series not found or contains no instances")
-    return _build_multipart_dicom_response(files)
+    return _build_multipart_response(payloads, item_media_type="application/dicom")
 
 
 @router.get("/studies/{study_uid}")
@@ -273,16 +522,16 @@ async def wado_get_study(
     """WADO-RS: Retrieve all DICOM SOP Instances for a Study as multipart/related."""
     actor_id, actor, test_id = _get_actor_context(request)
     accessible_group_ids = await _resolve_accessible_group_ids(current_user, group_context)
-    files = dicomweb_service.get_study_files(
+    payloads = dicomweb_service.get_study_payloads(
         study_uid,
         accessible_group_ids=accessible_group_ids,
         actor_id=actor_id,
         actor=actor,
         test_id=test_id,
     )
-    if not files:
+    if not payloads:
         raise HTTPException(status_code=404, detail="Study not found or contains no instances")
-    return _build_multipart_dicom_response(files)
+    return _build_multipart_response(payloads, item_media_type="application/dicom")
 
 
 # -----------------------------------------------------------------------------
@@ -445,29 +694,61 @@ async def wado_uri(
     studyUID: Optional[str] = Query(None),
     seriesUID: Optional[str] = Query(None),
     objectUID: Optional[str] = Query(None),
+    contentType: Optional[str] = Query(None),
+    frameNumber: int = Query(1, ge=1),
+    imageQuality: Optional[int] = Query(None, ge=1, le=100),
+    rows: Optional[int] = Query(None, ge=1),
+    columns: Optional[int] = Query(None, ge=1),
+    windowCenter: Optional[float] = Query(None),
+    windowWidth: Optional[float] = Query(None),
     current_user: Dict[str, Any] = Depends(get_current_user),
     group_context: Optional[Dict[str, Any]] = Depends(get_current_group_context),
 ):
-    """WADO-URI: Retrieve DICOM instance via legacy URL parameters."""
+    """WADO-URI: Retrieve DICOM instance or cached rendered JPEG via legacy URL parameters."""
     if requestType != "WADO" or not objectUID or not studyUID or not seriesUID:
         raise HTTPException(status_code=400, detail="Invalid WADO-URI parameters")
 
     actor_id, actor, test_id = _get_actor_context(request)
     accessible_group_ids = await _resolve_accessible_group_ids(current_user, group_context)
-    file_path = dicomweb_service.get_instance_file(
-        studyUID,
-        seriesUID,
-        objectUID,
+
+    if contentType and "image/jpeg" in contentType.lower():
+        try:
+            jpeg_bytes = dicomweb_service.get_rendered_instance_jpeg(
+                study_uid=studyUID,
+                series_uid=seriesUID,
+                sop_uid=objectUID,
+                frame=frameNumber,
+                quality=imageQuality,
+                rows=rows,
+                columns=columns,
+                window_center=windowCenter,
+                window_width=windowWidth,
+                accessible_group_ids=accessible_group_ids,
+                actor_id=actor_id,
+                actor=actor,
+                test_id=test_id,
+            )
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+        if not jpeg_bytes:
+            raise HTTPException(status_code=404, detail="DICOM object not found")
+        return Response(content=jpeg_bytes, media_type="image/jpeg", status_code=200)
+
+    dicom_bytes = dicomweb_service.get_instance_dicom_bytes(
+        study_uid=studyUID,
+        series_uid=seriesUID,
+        sop_uid=objectUID,
         accessible_group_ids=accessible_group_ids,
         actor_id=actor_id,
         actor=actor,
         test_id=test_id,
     )
-    if not file_path or not file_path.exists():
+    if not dicom_bytes:
         raise HTTPException(status_code=404, detail="DICOM object not found")
 
-    return FileResponse(
-        path=str(file_path),
+    return Response(
+        content=dicom_bytes,
         media_type="application/dicom",
-        filename=f"{objectUID}.dcm",
+        headers={"Content-Disposition": f'attachment; filename="{objectUID}.dcm"'},
+        status_code=200,
     )
