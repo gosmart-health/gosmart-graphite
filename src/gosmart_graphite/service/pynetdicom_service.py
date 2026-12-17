@@ -12,6 +12,8 @@ from pydicom.uid import (
     ExplicitVRLittleEndian,
     ImplicitVRLittleEndian,
     JPEG2000Lossless,
+    JPEGBaseline8Bit,
+    RLELossless,
     UID_dictionary,
 )
 from pynetdicom import AE, ALL_TRANSFER_SYNTAXES, StoragePresentationContexts, VerificationPresentationContexts, evt
@@ -32,6 +34,7 @@ from pynetdicom.sop_class import (
 )
 
 from gosmart_graphite.actor.audit_actor import record_audit
+from gosmart_graphite.actor.transcode_actor import request_transcode_dicom
 from gosmart_graphite.core.config import Settings, get_settings
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.db.neo4j import neo4j_client
@@ -43,6 +46,12 @@ from gosmart_graphite.model.audit import AuditAction
 from gosmart_graphite.service.graph_service import graph_service
 from gosmart_graphite.service.group_service import group_service
 from gosmart_graphite.service.media_service import media_service
+from gosmart_graphite.service.transcode_service import (
+    ULTRASOUND_SOP_CLASS_UIDS,
+    classify_image_category,
+    preferred_transfer_syntaxes_for_category,
+    select_negotiated_transfer_syntax,
+)
 
 logger = get_logger("gosmart_gs.dicom_net")
 
@@ -262,6 +271,35 @@ class PyNetDicomService:
         return self._client_ae
 
     @staticmethod
+    def build_scp_transfer_syntax_priority(sop_class_uid: str) -> List[str]:
+        """Return prioritized Transfer Syntax UIDs for inbound SCP acceptance per SOP Class.
+
+        Ensures compressed syntaxes take precedence over Implicit/Explicit VR Little Endian
+        when a remote SCU proposes multiple syntaxes in a single presentation context:
+        - Ultrasound SOP Classes prefer JPEG Baseline (Process 1) (.50), then JPEG 2000 Lossless (.90).
+        - Monochrome / general imaging SOP Classes prefer JPEG 2000 Lossless (.90), then JPEG Process 1 (.50).
+        """
+        if str(sop_class_uid) in ULTRASOUND_SOP_CLASS_UIDS:
+            head = [
+                str(JPEGBaseline8Bit),
+                str(JPEG2000Lossless),
+                str(RLELossless),
+                str(ExplicitVRLittleEndian),
+                str(ImplicitVRLittleEndian),
+            ]
+        else:
+            head = [
+                str(JPEG2000Lossless),
+                str(JPEGBaseline8Bit),
+                str(RLELossless),
+                str(ExplicitVRLittleEndian),
+                str(ImplicitVRLittleEndian),
+            ]
+        seen = set(head)
+        tail = [str(ts) for ts in ALL_TRANSFER_SYNTAXES if str(ts) not in seen]
+        return head + tail
+
+    @staticmethod
     def build_presentation_contexts(
         dicom_services: Optional[List[str]] = None,
         transfer_syntaxes: Optional[List[str]] = None,
@@ -270,8 +308,13 @@ class PyNetDicomService:
         # 1. Resolve Transfer Syntaxes
         ts_list: List[str] = []
         raw_ts = transfer_syntaxes or ["*"]
-        if "*" in raw_ts:
-            ts_list = [str(ts) for ts in ALL_TRANSFER_SYNTAXES]
+        use_wildcard_priority = "*" in raw_ts
+        if use_wildcard_priority:
+            ts_list = [str(ExplicitVRLittleEndian), str(ImplicitVRLittleEndian)] + [
+                str(ts)
+                for ts in ALL_TRANSFER_SYNTAXES
+                if str(ts) not in (str(ExplicitVRLittleEndian), str(ImplicitVRLittleEndian))
+            ]
         else:
             for ts_item in raw_ts:
                 resolved = resolve_uid(ts_item)
@@ -280,6 +323,7 @@ class PyNetDicomService:
                 else:
                     logger.warning("unknown_transfer_syntax_ignored", syntax=ts_item)
             if not ts_list:
+                use_wildcard_priority = True
                 ts_list = [str(ts) for ts in ALL_TRANSFER_SYNTAXES]
 
         # 2. Resolve Service Classes / SOP Classes
@@ -291,7 +335,12 @@ class PyNetDicomService:
             for ctx in VerificationPresentationContexts:
                 contexts.append(build_context(ctx.abstract_syntax, ts_list))
             for ctx in StoragePresentationContexts:
-                cx = build_context(ctx.abstract_syntax, ts_list)
+                storage_ts = (
+                    PyNetDicomService.build_scp_transfer_syntax_priority(str(ctx.abstract_syntax))
+                    if use_wildcard_priority
+                    else ts_list
+                )
+                cx = build_context(ctx.abstract_syntax, storage_ts)
                 cx.scu_role = True
                 cx.scp_role = True
                 contexts.append(cx)
@@ -312,7 +361,12 @@ class PyNetDicomService:
             for svc in raw_services:
                 resolved_uid = resolve_uid(svc)
                 if resolved_uid:
-                    contexts.append(build_context(str(resolved_uid), ts_list))
+                    svc_ts = (
+                        PyNetDicomService.build_scp_transfer_syntax_priority(str(resolved_uid))
+                        if use_wildcard_priority
+                        else ts_list
+                    )
+                    contexts.append(build_context(str(resolved_uid), svc_ts))
                 else:
                     logger.warning("unknown_service_class_ignored", service=svc)
 
@@ -1140,42 +1194,86 @@ class PyNetDicomService:
         yield 0x0000, None  # Success
 
     @staticmethod
+    def _classify_instance_record(inst: Dict[str, Any]) -> tuple[str, Optional[str]]:
+        """Determine (ImageCategory, native_transfer_syntax_uid) for a retrieved graph instance record."""
+        sop_class = str(inst.get("sop_class_uid") or "")
+        ts_uid = inst.get("transfer_syntax_uid")
+        pi = inst.get("photometric_interpretation")
+        samples = inst.get("samples_per_pixel")
+        bits = inst.get("bits_allocated")
+        modality = inst.get("modality")
+
+        # Fallback to reading DICOM header if legacy Neo4j Instance node lacks pixel metadata or TS
+        if (not pi and samples is None) or not ts_uid:
+            storage_uri = inst.get("storage_uri")
+            if storage_uri:
+                try:
+                    raw_bytes = media_service.read_sync(storage_uri)
+                    import io as _io
+
+                    import pydicom as _pydicom
+
+                    hdr = _pydicom.dcmread(_io.BytesIO(raw_bytes), stop_before_pixels=True, force=True)
+                    if not ts_uid:
+                        fm_ts = getattr(getattr(hdr, "file_meta", None), "TransferSyntaxUID", None)
+                        ts_uid = str(fm_ts) if fm_ts else None
+                    if not pi:
+                        pi = str(getattr(hdr, "PhotometricInterpretation", "") or "").strip() or None
+                    if samples is None and hasattr(hdr, "SamplesPerPixel"):
+                        samples = int(hdr.SamplesPerPixel)
+                    if bits is None and hasattr(hdr, "BitsAllocated"):
+                        bits = int(hdr.BitsAllocated)
+                    if not modality and hasattr(hdr, "Modality"):
+                        modality = str(hdr.Modality)
+                    has_pixels = bool(pi or samples is not None or getattr(hdr, "Rows", None))
+                    category = classify_image_category(
+                        modality=modality,
+                        sop_class_uid=sop_class,
+                        photometric_interpretation=pi,
+                        samples_per_pixel=samples,
+                        bits_allocated=bits,
+                        has_pixels=has_pixels,
+                    )
+                    return category, ts_uid
+                except Exception as why:
+                    logger.warning("instance_header_inspect_failed", storage_uri=storage_uri, error=str(why))
+
+        has_pixels = bool(pi or samples is not None or inst.get("number_of_frames"))
+        category = classify_image_category(
+            modality=modality,
+            sop_class_uid=sop_class,
+            photometric_interpretation=pi,
+            samples_per_pixel=samples,
+            bits_allocated=bits,
+            has_pixels=has_pixels,
+        )
+        return category, ts_uid
+
+    @staticmethod
     def build_outbound_move_contexts(matching_instances: List[Dict[str, Any]]) -> List[PresentationContext]:
         """Build optimized presentation contexts for outbound C-MOVE C-STORE sub-operations.
 
-        Proposes dedicated presentation contexts for each matching instance's native transfer
-        syntax to ensure peers like Micro DICOM negotiate the exact required syntax rather than
-        falling back to suboptimal formats. Also includes uncompressed transfer syntax fallbacks.
+        Proposes dedicated single-transfer-syntax presentation contexts ordered by image category:
+        - Monochrome: JPEG 2000 Lossless (.90) first, then native TS, then uncompressed fallbacks.
+        - Color Ultrasound: JPEG Baseline Process 1 (.50) first, then native TS, then uncompressed fallbacks.
+        - Other / Non-pixel: Native TS first, then uncompressed fallbacks.
         """
         contexts: List[PresentationContext] = []
         seen = set()
 
         for inst in matching_instances:
-            sop_class: str = inst.get("sop_class_uid", "")
-            ts_uid = inst.get("transfer_syntax_uid")
+            sop_class: str = str(inst.get("sop_class_uid") or "")
             if not sop_class:
                 continue
 
-            if not ts_uid:
-                storage_uri = inst.get("storage_uri")
-                if storage_uri:
-                    try:
-                        ds = media_service.read_dicom_sync(storage_uri)
-                        ts_uid = getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", None)
-                    except Exception as why:
-                        logger.error(f"Failed to read DICOM file from storage URI {storage_uri}: {why}")
+            category, native_ts = PyNetDicomService._classify_instance_record(inst)
+            preferred_syntaxes = preferred_transfer_syntaxes_for_category(category, native_ts)
 
-            if sop_class and ts_uid:
-                key = (str(sop_class), str(ts_uid))
+            for ts_uid in preferred_syntaxes:
+                key = (sop_class, str(ts_uid))
                 if key not in seen and len(contexts) < 120:
                     seen.add(key)
                     contexts.append(build_context(sop_class, [ts_uid]))
-
-            for fallback_ts in (ExplicitVRLittleEndian, ImplicitVRLittleEndian):
-                key = (str(sop_class), str(fallback_ts))
-                if key not in seen and len(contexts) < 120:
-                    seen.add(key)
-                    contexts.append(build_context(sop_class, [fallback_ts]))
 
         for cx in StoragePresentationContexts:
             if len(contexts) >= 128:
@@ -1184,6 +1282,81 @@ class PyNetDicomService:
                 contexts.append(build_context(cx.abstract_syntax, [ExplicitVRLittleEndian, ImplicitVRLittleEndian]))
 
         return contexts or list(StoragePresentationContexts)
+
+    def _prepare_dataset_for_subop(
+        self,
+        inst: Dict[str, Any],
+        accepted_contexts: List[PresentationContext],
+        require_scu_role: bool = False,
+        acted_by: str = "service:dicom_net",
+    ) -> Optional[Dataset]:
+        """Resolve, serve from :HAS_REPRESENTATION cache, or transcode a Dataset to the peer's best accepted TS."""
+        storage_uri = inst.get("storage_uri")
+        if not storage_uri:
+            return None
+
+        sop_uid = str(inst.get("sop_instance_uid") or "")
+        sop_class = str(inst.get("sop_class_uid") or "")
+        category, native_ts = self._classify_instance_record(inst)
+        preferred_syntaxes = preferred_transfer_syntaxes_for_category(category, native_ts)
+
+        target_ts = select_negotiated_transfer_syntax(
+            accepted_contexts,
+            sop_class,
+            preferred_syntaxes,
+            require_scu_role=require_scu_role,
+        )
+
+        # If no context info was captured or target matches native TS, return primary object directly
+        if target_ts is None or (native_ts and str(target_ts) == str(native_ts)):
+            return media_service.read_dicom_sync(storage_uri)
+
+        target_ts_str = str(target_ts)
+
+        # Fast path: check cached_representations already returned from GraphService
+        for rep in inst.get("cached_representations") or []:
+            if rep and str(rep.get("transfer_syntax_uid") or "") == target_ts_str and rep.get("storage_uri"):
+                cached_uri = rep["storage_uri"]
+                try:
+                    if media_service.exists_sync(cached_uri):
+                        logger.debug(
+                            "dicom_retrieve_cache_hit",
+                            sop_instance_uid=sop_uid,
+                            transfer_syntax_uid=target_ts_str,
+                            cached_uri=cached_uri,
+                        )
+                        return media_service.read_dicom_sync(cached_uri)
+                except Exception as cache_err:
+                    logger.warning(
+                        "dicom_retrieve_cache_read_failed",
+                        sop_instance_uid=sop_uid,
+                        cached_uri=cached_uri,
+                        error=str(cache_err),
+                    )
+
+        # On-demand transcode + cache persistence via DicomTranscodeActor
+        res = request_transcode_dicom(
+            {
+                "sop_instance_uid": sop_uid,
+                "target_transfer_syntax_uid": target_ts_str,
+                "storage_uri": storage_uri,
+                "series_node_id": inst.get("series_node_id"),
+                "instance_node_id": inst.get("instance_node_id"),
+                "test_id": inst.get("test_id"),
+                "acted_by": acted_by,
+            }
+        )
+        if res.get("success") and res.get("dataset") is not None:
+            return res["dataset"]
+
+        logger.error(
+            "dicom_subop_transcode_failed",
+            sop_instance_uid=sop_uid,
+            target_ts=target_ts_str,
+            error=res.get("error"),
+        )
+        # Return raw dataset so pynetdicom records sub-operation failure (0xA702/0xB000) cleanly
+        return media_service.read_dicom_sync(storage_uri)
 
     def handle_c_move(self, event: Any):
         """Handle incoming C-MOVE retrieve request.
@@ -1267,15 +1440,30 @@ class PyNetDicomService:
             details={"level": query["level"], "num_instances": len(matching_instances)},
         )
 
-        # 1. First yield: Destination (host, port, {"contexts": outbound_contexts})
+        # 1. First yield: Destination (host, port, {"contexts": outbound_contexts, "evt_handlers": ...})
         outbound_contexts = self.build_outbound_move_contexts(matching_instances)
-        yield dest_host, dest_port, {"contexts": outbound_contexts}
+        move_assoc_holder: Dict[str, Any] = {}
+
+        def _on_move_assoc_established(est_event: Any) -> None:
+            move_assoc_holder["assoc"] = getattr(est_event, "assoc", None)
+
+        yield (
+            dest_host,
+            dest_port,
+            {
+                "contexts": outbound_contexts,
+                "evt_handlers": [(evt.EVT_ESTABLISHED, _on_move_assoc_established)],
+            },
+        )
 
         # 2. Second yield: Number of C-STORE sub-operations
         num_sub_operations = len(matching_instances)
         yield num_sub_operations
 
-        # 3. Stream each instance to destination Storage SCP
+        # 3. Stream each instance to destination Storage SCP (transcoding/serving from cache as negotiated)
+        move_assoc = move_assoc_holder.get("assoc")
+        accepted_contexts = list(getattr(move_assoc, "accepted_contexts", []) or [])
+
         for inst in matching_instances:
             if getattr(event, "is_cancelled", False):
                 yield 0xFE00, None
@@ -1284,8 +1472,14 @@ class PyNetDicomService:
             if not storage_uri:
                 continue
             try:
-                ds = media_service.read_dicom_sync(storage_uri)
-                yield 0xFF00, ds
+                ds = self._prepare_dataset_for_subop(
+                    inst,
+                    accepted_contexts,
+                    require_scu_role=False,
+                    acted_by=f"ae:{calling_aet}",
+                )
+                if ds is not None:
+                    yield 0xFF00, ds
             except Exception as read_err:
                 logger.error("c_move_instance_read_failed", storage_uri=storage_uri, error=str(read_err))
 
@@ -1335,7 +1529,8 @@ class PyNetDicomService:
         num_sub_operations = len(matching_instances)
         yield num_sub_operations
 
-        # 2. Stream instances across current association
+        # 2. Stream instances across current association (transcoding/serving from cache as negotiated)
+        accepted_contexts = list(getattr(getattr(event, "assoc", None), "accepted_contexts", []) or [])
         for inst in matching_instances:
             if getattr(event, "is_cancelled", False):
                 yield 0xFE00, None
@@ -1344,8 +1539,14 @@ class PyNetDicomService:
             if not storage_uri:
                 continue
             try:
-                ds = media_service.read_dicom_sync(storage_uri)
-                yield 0xFF00, ds
+                ds = self._prepare_dataset_for_subop(
+                    inst,
+                    accepted_contexts,
+                    require_scu_role=True,
+                    acted_by=f"ae:{calling_aet}",
+                )
+                if ds is not None:
+                    yield 0xFF00, ds
             except Exception as read_err:
                 logger.error("c_get_instance_read_failed", storage_uri=storage_uri, error=str(read_err))
 

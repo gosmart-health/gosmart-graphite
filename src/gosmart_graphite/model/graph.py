@@ -1,5 +1,5 @@
 from datetime import datetime, timedelta, timezone
-from typing import Any, ClassVar, Dict, List, Optional
+from typing import Any, ClassVar, Dict, List, Literal, Optional
 
 from pydantic import AliasChoices, BaseModel, Field, model_validator
 
@@ -61,8 +61,23 @@ class InstanceNode(AuditableNode):
     sop_class_uid: Optional[str] = Field(None, description="SOP Class UID (0008,0016)")
     instance_number: Optional[int] = Field(None, description="Instance Number (0020,0013)")
     transfer_syntax_uid: Optional[str] = Field(None, description="Transfer Syntax UID (0002,0010)")
+    transfer_syntax_name: Optional[str] = Field(None, description="Human-readable Transfer Syntax Name")
     storage_uri: Optional[str] = Field(None, description="URI where the raw DICOM file is persisted")
     file_size_bytes: Optional[int] = Field(None, description="File size in bytes")
+
+    # Image pixel header metadata (for fast transfer syntax negotiation & WADO rendering)
+    photometric_interpretation: Optional[str] = Field(
+        None, description="Photometric Interpretation (0028,0004), e.g. MONOCHROME2, RGB, YBR_FULL_422"
+    )
+    samples_per_pixel: Optional[int] = Field(None, description="Samples per Pixel (0028,0002), e.g. 1 or 3")
+    bits_allocated: Optional[int] = Field(None, description="Bits Allocated (0028,0100), e.g. 8 or 16")
+    bits_stored: Optional[int] = Field(None, description="Bits Stored (0028,0101)")
+    pixel_representation: Optional[int] = Field(
+        None, description="Pixel Representation (0028,0103): 0=unsigned, 1=signed"
+    )
+    number_of_frames: Optional[int] = Field(None, description="Number of Frames (0028,0008)")
+    rows: Optional[int] = Field(None, description="Image Rows (0028,0010)")
+    columns: Optional[int] = Field(None, description="Image Columns (0028,0011)")
 
     # Instance-level stream provenance
     Source: Optional[str] = Field(
@@ -205,9 +220,47 @@ class HasSeriesRelation(AuditableRelation):
 
 
 class HasInstanceRelation(AuditableRelation):
-    """Relationship connecting Series -> Instance."""
+    """Relationship connecting Series -> Instance for the primary ingested DICOM object."""
 
     __type__: ClassVar[str] = "HAS_INSTANCE"
+
+    transfer_syntax_uid: Optional[str] = Field(default=None, description="Original Transfer Syntax UID (0002,0010)")
+    transfer_syntax_name: Optional[str] = Field(default=None, description="Human-readable Transfer Syntax Name")
+    storage_uri: Optional[str] = Field(default=None, description="Storage URI of the primary ingested DICOM object")
+
+
+class HasRepresentationRelation(AuditableRelation):
+    """Relationship connecting Series -> Instance for cached transcoded DICOM or WADO-RS representations."""
+
+    __type__: ClassVar[str] = "HAS_REPRESENTATION"
+
+    representation_kind: Literal["DICOM_PART10", "WADO_RENDERED"] = Field(
+        ..., description="Representation kind: DICOM_PART10 or WADO_RENDERED"
+    )
+    transform_key: str = Field(..., description="Canonical deterministic transformation lookup key")
+    transfer_syntax_uid: Optional[str] = Field(default=None, description="Transfer Syntax UID of the cached object")
+    transfer_syntax_name: Optional[str] = Field(default=None, description="Human-readable Transfer Syntax Name")
+    media_type: str = Field(default="application/dicom", description="MIME media type (application/dicom, image/jpeg)")
+    storage_uri: str = Field(..., description="Storage URI of the cached representation")
+    file_size_bytes: Optional[int] = Field(default=None, description="Cached object size in bytes")
+
+    # WADO-specific transformation attributes
+    wado_frame: Optional[int] = Field(default=None, description="1-based rendered frame number")
+    wado_quality: Optional[int] = Field(default=None, description="Rendered JPEG quality (1-100)")
+    wado_rows: Optional[int] = Field(default=None, description="Target viewport height in pixels")
+    wado_columns: Optional[int] = Field(default=None, description="Target viewport width in pixels")
+    wado_window_center: Optional[float] = Field(default=None, description="VOI window center")
+    wado_window_width: Optional[float] = Field(default=None, description="VOI window width")
+    wado_window_shape: Optional[str] = Field(default=None, description="VOI LUT function shape")
+
+    def get_identity_subset(self) -> Dict[str, Any]:
+        """Compute deterministic UUIDv5 ID per (Series, Instance, transform_key)."""
+        return {
+            "start_node_id": self.start_node_id,
+            "type": self.__type__,
+            "end_node_id": self.end_node_id,
+            "transform_key": self.transform_key,
+        }
 
 
 # Generic Query Models

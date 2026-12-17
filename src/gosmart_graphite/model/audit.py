@@ -72,6 +72,7 @@ class AuditAction(str, Enum):
     DICOM_C_FIND_EXECUTED = "DICOM C-FIND Executed"
     DICOM_C_MOVE_REQUESTED = "DICOM C-MOVE Requested"
     DICOM_C_GET_EXECUTED = "DICOM C-GET Executed"
+    DICOM_INSTANCE_TRANSCODED = "DICOM Instance Transcoded"
 
     # Ingestion & Clinical Data Actions
     STUDY_INGESTED = "Study Ingested"
@@ -90,6 +91,7 @@ class AuditAction(str, Enum):
     DICOMWEB_STUDY_RETRIEVED = "DICOMweb Study Retrieved"
     DICOMWEB_INSTANCES_STORED = "DICOMweb Instances Stored"
     DICOMWEB_WADO_URI_RETRIEVED = "DICOMweb WADO-URI Retrieved"
+    DICOMWEB_RENDERED_RETRIEVED = "DICOMweb Rendered Image Retrieved"
 
     # System & Media Operations
     SYSTEM_BOOTSTRAPPED = "System Bootstrapped"

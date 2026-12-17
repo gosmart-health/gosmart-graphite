@@ -14,44 +14,48 @@ from pynetdicom import AE, StoragePresentationContexts
 from pynetdicom.presentation import PresentationContext, build_context
 
 from gosmart_graphite.actor.audit_actor import record_audit
+from gosmart_graphite.actor.transcode_actor import request_transcode_dicom
 from gosmart_graphite.core.config import get_settings
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.model.audit import AuditAction
 from gosmart_graphite.model.graph import TransferStatusNode
 from gosmart_graphite.service.graph_service import graph_service
+from gosmart_graphite.service.transcode_service import (
+    classify_dataset,
+    preferred_transfer_syntaxes_for_category,
+    select_negotiated_transfer_syntax,
+    transcode_service,
+)
 
 logger = get_logger("gosmart_gs.store_scu_actor")
 
 
 def build_store_contexts(datasets: List[Dataset]) -> List[PresentationContext]:
-    """Build presentation contexts proposing dedicated single native transfer syntax per context.
+    """Build presentation contexts proposing dedicated single transfer syntax per context in category priority order.
 
-    Prevents SCPs like MicroDICOM (MDICOM) from choosing suboptimal or rejected transfer
-    syntaxes when multiple syntaxes are bundled into a single presentation context.
+    - Monochrome images: JPEG 2000 Lossless (.90) first, then native TS, then uncompressed fallbacks.
+    - Color Ultrasound images: JPEG Baseline Process 1 (.50) first, then native TS, then uncompressed fallbacks.
+    - Other / Non-pixel datasets: Native TS first, then uncompressed fallbacks.
     """
     contexts: List[PresentationContext] = []
     seen: Set[Tuple[str, str]] = set()
 
-    # 1. Propose exact native transfer syntax per dataset as dedicated individual contexts
+    # 1. Propose category-preferred transfer syntaxes as dedicated individual contexts
     for ds in datasets:
         sop_class = str(getattr(ds, "SOPClassUID", ""))
         if not sop_class:
             continue
 
         file_meta = getattr(ds, "file_meta", None)
-        ts_uid = str(getattr(file_meta, "TransferSyntaxUID", ExplicitVRLittleEndian))
+        native_ts = str(getattr(file_meta, "TransferSyntaxUID", ExplicitVRLittleEndian))
+        category = classify_dataset(ds)
+        preferred_syntaxes = preferred_transfer_syntaxes_for_category(category, native_ts)
 
-        key = (sop_class, ts_uid)
-        if key not in seen and len(contexts) < 120:
-            seen.add(key)
-            contexts.append(build_context(sop_class, [ts_uid]))
-
-        # Dedicated single-syntax fallback contexts
-        for fallback_ts in (ExplicitVRLittleEndian, ImplicitVRLittleEndian):
-            fb_key = (sop_class, str(fallback_ts))
-            if fb_key not in seen and len(contexts) < 120:
-                seen.add(fb_key)
-                contexts.append(build_context(sop_class, [fallback_ts]))
+        for ts_uid in preferred_syntaxes:
+            key = (sop_class, str(ts_uid))
+            if key not in seen and len(contexts) < 120:
+                seen.add(key)
+                contexts.append(build_context(sop_class, [ts_uid]))
 
     # 2. Add remaining standard Storage presentation contexts if space permits
     for cx in StoragePresentationContexts:
@@ -307,11 +311,58 @@ class DicomStoreWorkerActor(pykka.ThreadingActor):
 
                 sop_uid = str(getattr(ds, "SOPInstanceUID", ""))
                 sop_class_uid = str(getattr(ds, "SOPClassUID", ""))
-                ts_uid = str(getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", ExplicitVRLittleEndian))
+                native_ts_uid = str(
+                    getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", ExplicitVRLittleEndian)
+                )
+                category = classify_dataset(ds)
+                preferred_syntaxes = preferred_transfer_syntaxes_for_category(category, native_ts_uid)
+                target_ts = select_negotiated_transfer_syntax(
+                    getattr(assoc, "accepted_contexts", []) or [],
+                    sop_class_uid,
+                    preferred_syntaxes,
+                    require_scu_role=False,
+                )
+
+                send_ds = ds
+                send_obj_ref = obj_ref
+                send_byte_size = byte_size
+                ts_uid = native_ts_uid
+
+                if target_ts is not None and str(target_ts) != native_ts_uid:
+                    target_ts_str = str(target_ts)
+                    if not obj_ref.startswith("memory://"):
+                        tc_res = request_transcode_dicom(
+                            {
+                                "sop_instance_uid": sop_uid,
+                                "target_transfer_syntax_uid": target_ts_str,
+                                "storage_uri": obj_ref,
+                                "dataset": ds,
+                                "test_id": test_id,
+                                "acted_by": acted_by,
+                            }
+                        )
+                        if tc_res.get("success") and tc_res.get("dataset") is not None:
+                            send_ds = tc_res["dataset"]
+                            send_obj_ref = tc_res.get("storage_uri") or obj_ref
+                            if tc_res.get("file_size_bytes"):
+                                send_byte_size = int(tc_res["file_size_bytes"])
+                            ts_uid = target_ts_str
+                    else:
+                        try:
+                            jpeg_q = int(getattr(self.settings, "DICOM_JPEG_QUALITY", 90))
+                            send_ds = transcode_service.transcode_dataset(ds, target_ts_str, jpeg_quality=jpeg_q)
+                            ts_uid = target_ts_str
+                        except Exception as tc_err:
+                            logger.warning(
+                                "store_scu_memory_transcode_failed",
+                                sop_uid=sop_uid,
+                                target_ts=target_ts_str,
+                                error=str(tc_err),
+                            )
 
                 start_time = time.perf_counter()
                 try:
-                    status_ds = assoc.send_c_store(ds)
+                    status_ds = assoc.send_c_store(send_ds)
                     transfer_time_ms = max(1, int((time.perf_counter() - start_time) * 1000))
                     status_int = status_ds.Status if status_ds else 0xC000
                     status_hex = f"0x{status_int:04X}"
@@ -338,9 +389,9 @@ class DicomStoreWorkerActor(pykka.ThreadingActor):
                 status_node = TransferStatusNode(
                     sender=calling_aet,
                     recipient=destination_aet,
-                    objectRef=obj_ref,
+                    objectRef=send_obj_ref,
                     transferTimeMs=transfer_time_ms,
-                    transferBytes=byte_size,
+                    transferBytes=send_byte_size,
                     statusCode=status_hex,
                     statusMessage=msg_text,
                     sop_instance_uid=sop_uid,
@@ -373,7 +424,7 @@ class DicomStoreWorkerActor(pykka.ThreadingActor):
                         "sop_class_uid": sop_class_uid,
                         "transfer_syntax_uid": ts_uid,
                         "transfer_time_ms": transfer_time_ms,
-                        "transfer_bytes": byte_size,
+                        "transfer_bytes": send_byte_size,
                     },
                     test_id=test_id,
                 )
@@ -386,7 +437,7 @@ class DicomStoreWorkerActor(pykka.ThreadingActor):
                         "status_code": status_hex,
                         "success": is_success or is_warning,
                         "transfer_time_ms": transfer_time_ms,
-                        "transfer_bytes": byte_size,
+                        "transfer_bytes": send_byte_size,
                     }
                 )
 

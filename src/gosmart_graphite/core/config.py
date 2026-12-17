@@ -232,6 +232,22 @@ class Settings(BaseSettings):
     DICOM_AE_TITLE: str = Field(default="GOSMART_GRAPHITE", description="Application Entity Title")
     DICOM_SCP_PORT: int = Field(default=11112, description="DICOM C-STORE/C-ECHO SCP Port")
     DICOM_MAX_PDU: int = Field(default=16382, description="Maximum PDU length in bytes")
+    DICOM_TRANSCODE_MAX_WORKERS: int = Field(
+        default=4,
+        ge=1,
+        description="Worker pool size for DicomTranscodeActor",
+    )
+    DICOM_TRANSCODE_TIMEOUT_SEC: float = Field(
+        default=60.0,
+        gt=0.0,
+        description="Timeout in seconds for synchronous transcode actor requests",
+    )
+    DICOM_JPEG_QUALITY: int = Field(
+        default=90,
+        ge=1,
+        le=100,
+        description="Default JPEG quality (1-100) for Color US JPEG Process 1 and WADO-RS JPEG rendering",
+    )
 
     # Authentication & JWT Security Settings
     JWT_SECRET_KEY: SecretStr = Field(

@@ -20,7 +20,7 @@ from gosmart_graphite.model.auditable import (
 )
 from gosmart_graphite.model.auth import BelongsToRelation, PerformedAtRelation
 from gosmart_graphite.model.dicom import DicomHierarchy
-from gosmart_graphite.model.graph import TransferStatusNode
+from gosmart_graphite.model.graph import HasRepresentationRelation, TransferStatusNode
 
 logger = get_logger("gosmart_gs.graph")
 
@@ -104,8 +104,17 @@ ON CREATE SET i.sop_instance_uid = $instance.sop_instance_uid,
               i.sop_class_uid = $instance.sop_class_uid,
               i.instance_number = $instance.instance_number,
               i.transfer_syntax_uid = $instance.transfer_syntax_uid,
+              i.transfer_syntax_name = $instance.transfer_syntax_name,
               i.storage_uri = $instance.storage_uri,
               i.file_size_bytes = $instance.file_size_bytes,
+              i.photometric_interpretation = $instance.photometric_interpretation,
+              i.samples_per_pixel = $instance.samples_per_pixel,
+              i.bits_allocated = $instance.bits_allocated,
+              i.bits_stored = $instance.bits_stored,
+              i.pixel_representation = $instance.pixel_representation,
+              i.number_of_frames = $instance.number_of_frames,
+              i.rows = $instance.rows,
+              i.columns = $instance.columns,
               i.Source = $instance.Source,
               i.SourceIdentity = $instance.SourceIdentity,
               i.Destination = $instance.Destination,
@@ -118,6 +127,18 @@ ON CREATE SET i.sop_instance_uid = $instance.sop_instance_uid,
               i.ExpiresAt = CASE WHEN $instance.ExpiresAt IS NOT NULL THEN datetime($instance.ExpiresAt) ELSE null END
 ON MATCH SET  i.storage_uri = coalesce($instance.storage_uri, i.storage_uri),
               i.file_size_bytes = coalesce($instance.file_size_bytes, i.file_size_bytes),
+              i.transfer_syntax_uid = coalesce($instance.transfer_syntax_uid, i.transfer_syntax_uid),
+              i.transfer_syntax_name = coalesce($instance.transfer_syntax_name, i.transfer_syntax_name),
+              i.photometric_interpretation = coalesce(
+                  $instance.photometric_interpretation, i.photometric_interpretation
+              ),
+              i.samples_per_pixel = coalesce($instance.samples_per_pixel, i.samples_per_pixel),
+              i.bits_allocated = coalesce($instance.bits_allocated, i.bits_allocated),
+              i.bits_stored = coalesce($instance.bits_stored, i.bits_stored),
+              i.pixel_representation = coalesce($instance.pixel_representation, i.pixel_representation),
+              i.number_of_frames = coalesce($instance.number_of_frames, i.number_of_frames),
+              i.rows = coalesce($instance.rows, i.rows),
+              i.columns = coalesce($instance.columns, i.columns),
               i.Source = coalesce(i.Source, $instance.Source),
               i.SourceIdentity = coalesce(i.SourceIdentity, $instance.SourceIdentity),
               i.Destination = coalesce(i.Destination, $instance.Destination),
@@ -150,13 +171,19 @@ ON CREATE SET r_se.test_id = $rel_se.test_id,
 ON MATCH SET  r_se.test_id = coalesce($rel_se.test_id, r_se.test_id)
 
 MERGE (se)-[r_ei:HAS_INSTANCE {id: $rel_ei.id}]->(i)
-ON CREATE SET r_ei.test_id = $rel_ei.test_id,
+ON CREATE SET r_ei.transfer_syntax_uid = $rel_ei.transfer_syntax_uid,
+              r_ei.transfer_syntax_name = $rel_ei.transfer_syntax_name,
+              r_ei.storage_uri = $rel_ei.storage_uri,
+              r_ei.test_id = $rel_ei.test_id,
               r_ei.Action = "CREATE",
               r_ei.ActedAt = datetime({timezone: 'UTC'}),
               r_ei.ActedBy = $rel_ei.ActedBy,
               r_ei.CreatedAt = datetime({timezone: 'UTC'}),
               r_ei.ExpiresAt = CASE WHEN $rel_ei.ExpiresAt IS NOT NULL THEN datetime($rel_ei.ExpiresAt) ELSE null END
-ON MATCH SET  r_ei.test_id = coalesce($rel_ei.test_id, r_ei.test_id)
+ON MATCH SET  r_ei.transfer_syntax_uid = coalesce($rel_ei.transfer_syntax_uid, r_ei.transfer_syntax_uid),
+              r_ei.transfer_syntax_name = coalesce($rel_ei.transfer_syntax_name, r_ei.transfer_syntax_name),
+              r_ei.storage_uri = coalesce($rel_ei.storage_uri, r_ei.storage_uri),
+              r_ei.test_id = coalesce($rel_ei.test_id, r_ei.test_id)
 
 WITH p, s, se, i
 CALL (p, s) {
@@ -315,6 +342,10 @@ class GraphService:
         """Detach and delete all nodes and associated relationships tagged with test_id."""
         if not test_id:
             return 0
+        await self.client.execute_query(
+            "MATCH ()-[r {test_id: $test_id}]-() DELETE r",
+            {"test_id": test_id},
+        )
         query = """
         MATCH (n {test_id: $test_id})
         DETACH DELETE n
@@ -324,9 +355,10 @@ class GraphService:
         return records[0].get("deleted_count", 0) if records else 0
 
     def cleanup_test_data_sync(self, test_id: str) -> int:
-        """Detach and delete all nodes tagged with test_id synchronously."""
+        """Detach and delete all nodes and relationships tagged with test_id synchronously."""
         if not test_id:
             return 0
+        rel_query = "MATCH ()-[r {test_id: $test_id}]-() DELETE r"
         query = """
         MATCH (n {test_id: $test_id})
         DETACH DELETE n
@@ -335,6 +367,7 @@ class GraphService:
         try:
             driver = self.client.get_sync_driver()
             with driver.session() as session:
+                session.run(rel_query, {"test_id": test_id})
                 result = session.run(query, {"test_id": test_id})
                 record = result.single()
                 return record["deleted_count"] if record else 0
@@ -405,10 +438,36 @@ class GraphService:
             OR g_s.id IN $accessible_group_ids
             OR g_p.id IN $accessible_group_ids
           )
-        RETURN i.sop_instance_uid AS sop_instance_uid,
+        WITH DISTINCT se, i
+        OPTIONAL MATCH (se)-[rep:HAS_REPRESENTATION]->(i)
+          WHERE (rep.Action IS NULL OR rep.Action <> 'DELETE')
+            AND (rep.ExpiresAt IS NULL OR rep.ExpiresAt > datetime({timezone: 'UTC'}))
+            AND rep.representation_kind = 'DICOM_PART10'
+        RETURN se.id AS series_node_id,
+               se.series_instance_uid AS series_instance_uid,
+               se.modality AS modality,
+               i.id AS instance_node_id,
+               i.sop_instance_uid AS sop_instance_uid,
                i.sop_class_uid AS sop_class_uid,
+               i.instance_number AS instance_number,
                i.transfer_syntax_uid AS transfer_syntax_uid,
-               i.storage_uri AS storage_uri
+               i.transfer_syntax_name AS transfer_syntax_name,
+               i.storage_uri AS storage_uri,
+               i.photometric_interpretation AS photometric_interpretation,
+               i.samples_per_pixel AS samples_per_pixel,
+               i.bits_allocated AS bits_allocated,
+               i.number_of_frames AS number_of_frames,
+               i.test_id AS test_id,
+               [x IN collect(
+                 CASE WHEN rep IS NOT NULL THEN {
+                   id: rep.id,
+                   transform_key: rep.transform_key,
+                   transfer_syntax_uid: rep.transfer_syntax_uid,
+                   transfer_syntax_name: rep.transfer_syntax_name,
+                   storage_uri: rep.storage_uri,
+                   file_size_bytes: rep.file_size_bytes
+                 } ELSE null END
+               ) WHERE x IS NOT NULL] AS cached_representations
         ORDER BY i.instance_number ASC, i.sop_instance_uid ASC
         """
         try:
@@ -513,6 +572,230 @@ class GraphService:
         except Exception as e:
             logger.warning("graph_instance_storage_uri_failed", sop_uid=sop_uid, error=str(e))
         return None
+
+    def get_instance_with_representations_sync(
+        self,
+        sop_uid: str,
+        study_uid: Optional[str] = None,
+        series_uid: Optional[str] = None,
+        accessible_group_ids: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Resolve an instance's primary metadata and all active cached :HAS_REPRESENTATION edges."""
+        query = """
+        MATCH (s:Study)-[:HAS_SERIES]->(se:Series)-[:HAS_INSTANCE]->(i:Instance {sop_instance_uid: $sop_uid})
+        WHERE (i.Action IS NULL OR i.Action <> 'DELETE')
+          AND (i.ExpiresAt IS NULL OR i.ExpiresAt > datetime({timezone: 'UTC'}))
+          AND ($study_uid IS NULL OR $study_uid = '' OR s.study_instance_uid = $study_uid)
+          AND ($series_uid IS NULL OR $series_uid = '' OR se.series_instance_uid = $series_uid)
+        OPTIONAL MATCH (s)-[:PERFORMED_AT]->(g_s:Group)
+          WHERE (g_s.Action IS NULL OR g_s.Action <> 'DELETE')
+        WITH s, se, i, g_s
+        WHERE ($accessible_group_ids IS NULL OR g_s.id IN $accessible_group_ids)
+        WITH DISTINCT s, se, i
+        OPTIONAL MATCH (se)-[rep:HAS_REPRESENTATION]->(i)
+          WHERE (rep.Action IS NULL OR rep.Action <> 'DELETE')
+            AND (rep.ExpiresAt IS NULL OR rep.ExpiresAt > datetime({timezone: 'UTC'}))
+        RETURN s.study_instance_uid AS study_instance_uid,
+               se.id AS series_node_id,
+               se.series_instance_uid AS series_instance_uid,
+               se.modality AS modality,
+               i.id AS instance_node_id,
+               i.sop_instance_uid AS sop_instance_uid,
+               i.sop_class_uid AS sop_class_uid,
+               i.transfer_syntax_uid AS transfer_syntax_uid,
+               i.transfer_syntax_name AS transfer_syntax_name,
+               i.storage_uri AS storage_uri,
+               i.photometric_interpretation AS photometric_interpretation,
+               i.samples_per_pixel AS samples_per_pixel,
+               i.bits_allocated AS bits_allocated,
+               i.number_of_frames AS number_of_frames,
+               i.rows AS rows,
+               i.columns AS columns,
+               i.test_id AS test_id,
+               [x IN collect(
+                 CASE WHEN rep IS NOT NULL THEN {
+                   id: rep.id,
+                   representation_kind: rep.representation_kind,
+                   transform_key: rep.transform_key,
+                   transfer_syntax_uid: rep.transfer_syntax_uid,
+                   transfer_syntax_name: rep.transfer_syntax_name,
+                   media_type: rep.media_type,
+                   storage_uri: rep.storage_uri,
+                   file_size_bytes: rep.file_size_bytes,
+                   wado_frame: rep.wado_frame,
+                   wado_quality: rep.wado_quality,
+                   wado_rows: rep.wado_rows,
+                   wado_columns: rep.wado_columns,
+                   wado_window_center: rep.wado_window_center,
+                   wado_window_width: rep.wado_window_width,
+                   wado_window_shape: rep.wado_window_shape
+                 } ELSE null END
+               ) WHERE x IS NOT NULL] AS cached_representations
+        LIMIT 1
+        """
+        try:
+            driver = self.client.get_sync_driver()
+            with driver.session(database=self.client.settings.DB_DATABASE) as session:
+                result = session.run(
+                    query,
+                    sop_uid=sop_uid,
+                    study_uid=study_uid,
+                    series_uid=series_uid,
+                    accessible_group_ids=accessible_group_ids,
+                )
+                record = result.single()
+                if record:
+                    return record.data()
+        except Exception as e:
+            logger.warning("graph_instance_with_representations_failed", sop_uid=sop_uid, error=str(e))
+        return None
+
+    def get_cached_representation_sync(
+        self,
+        sop_uid: str,
+        transform_key: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Look up a single active cached :HAS_REPRESENTATION edge by sop_instance_uid and transform_key."""
+        query = """
+        MATCH (se:Series)-[rep:HAS_REPRESENTATION {transform_key: $transform_key}]->(
+            i:Instance {sop_instance_uid: $sop_uid}
+        )
+        WHERE (rep.Action IS NULL OR rep.Action <> 'DELETE')
+          AND (rep.ExpiresAt IS NULL OR rep.ExpiresAt > datetime({timezone: 'UTC'}))
+          AND (i.Action IS NULL OR i.Action <> 'DELETE')
+        RETURN rep.id AS id,
+               se.id AS series_node_id,
+               i.id AS instance_node_id,
+               rep.representation_kind AS representation_kind,
+               rep.transform_key AS transform_key,
+               rep.transfer_syntax_uid AS transfer_syntax_uid,
+               rep.transfer_syntax_name AS transfer_syntax_name,
+               rep.media_type AS media_type,
+               rep.storage_uri AS storage_uri,
+               rep.file_size_bytes AS file_size_bytes,
+               rep.wado_frame AS wado_frame,
+               rep.wado_quality AS wado_quality,
+               rep.wado_rows AS wado_rows,
+               rep.wado_columns AS wado_columns,
+               rep.wado_window_center AS wado_window_center,
+               rep.wado_window_width AS wado_window_width,
+               rep.wado_window_shape AS wado_window_shape
+        LIMIT 1
+        """
+        try:
+            driver = self.client.get_sync_driver()
+            with driver.session(database=self.client.settings.DB_DATABASE) as session:
+                record = session.run(query, sop_uid=sop_uid, transform_key=transform_key).single()
+                if record:
+                    return record.data()
+        except Exception as e:
+            logger.warning(
+                "graph_get_cached_representation_failed",
+                sop_uid=sop_uid,
+                transform_key=transform_key,
+                error=str(e),
+            )
+        return None
+
+    @staticmethod
+    def _prepare_representation_params(rel: HasRepresentationRelation) -> Dict[str, Any]:
+        """Serialize HasRepresentationRelation parameters for idempotent Cypher MERGE."""
+        d = rel.model_dump()
+        for k, v in d.items():
+            if isinstance(v, datetime):
+                d[k] = v.isoformat()
+        return d
+
+    def save_representation_sync(self, rel: HasRepresentationRelation) -> Optional[Dict[str, Any]]:
+        """Idempotently persist a (:Series)-[:HAS_REPRESENTATION]->(:Instance) edge synchronously."""
+        query = """
+        MATCH (se:Series {id: $start_node_id}), (i:Instance {id: $end_node_id})
+        MERGE (se)-[r:HAS_REPRESENTATION {id: $id}]->(i)
+        ON CREATE SET r.representation_kind = $representation_kind,
+                      r.transform_key = $transform_key,
+                      r.transfer_syntax_uid = $transfer_syntax_uid,
+                      r.transfer_syntax_name = $transfer_syntax_name,
+                      r.media_type = $media_type,
+                      r.storage_uri = $storage_uri,
+                      r.file_size_bytes = $file_size_bytes,
+                      r.wado_frame = $wado_frame,
+                      r.wado_quality = $wado_quality,
+                      r.wado_rows = $wado_rows,
+                      r.wado_columns = $wado_columns,
+                      r.wado_window_center = $wado_window_center,
+                      r.wado_window_width = $wado_window_width,
+                      r.wado_window_shape = $wado_window_shape,
+                      r.test_id = $test_id,
+                      r.Action = "CREATE",
+                      r.ActedAt = datetime({timezone: 'UTC'}),
+                      r.ActedBy = $ActedBy,
+                      r.CreatedAt = datetime({timezone: 'UTC'}),
+                      r.ExpiresAt = CASE WHEN $ExpiresAt IS NOT NULL THEN datetime($ExpiresAt) ELSE null END
+        ON MATCH SET  r.storage_uri = coalesce($storage_uri, r.storage_uri),
+                      r.file_size_bytes = coalesce($file_size_bytes, r.file_size_bytes),
+                      r.transfer_syntax_uid = coalesce($transfer_syntax_uid, r.transfer_syntax_uid),
+                      r.transfer_syntax_name = coalesce($transfer_syntax_name, r.transfer_syntax_name),
+                      r.test_id = coalesce($test_id, r.test_id),
+                      r.Action = "UPDATE",
+                      r.ActedAt = datetime({timezone: 'UTC'}),
+                      r.ActedBy = $ActedBy,
+                      r.UpdatedAt = datetime({timezone: 'UTC'})
+        RETURN r.id AS id, r.storage_uri AS storage_uri, r.transform_key AS transform_key
+        """
+        params = self._prepare_representation_params(rel)
+        try:
+            driver = self.client.get_sync_driver()
+            with driver.session(database=self.client.settings.DB_DATABASE) as session:
+                record = session.run(query, **params).single()
+                return record.data() if record else None
+        except Exception as e:
+            logger.warning(
+                "graph_save_representation_sync_failed",
+                rel_id=rel.id,
+                transform_key=rel.transform_key,
+                error=str(e),
+            )
+            return None
+
+    async def save_representation(self, rel: HasRepresentationRelation) -> Optional[Dict[str, Any]]:
+        """Idempotently persist a (:Series)-[:HAS_REPRESENTATION]->(:Instance) edge asynchronously."""
+        query = """
+        MATCH (se:Series {id: $start_node_id}), (i:Instance {id: $end_node_id})
+        MERGE (se)-[r:HAS_REPRESENTATION {id: $id}]->(i)
+        ON CREATE SET r.representation_kind = $representation_kind,
+                      r.transform_key = $transform_key,
+                      r.transfer_syntax_uid = $transfer_syntax_uid,
+                      r.transfer_syntax_name = $transfer_syntax_name,
+                      r.media_type = $media_type,
+                      r.storage_uri = $storage_uri,
+                      r.file_size_bytes = $file_size_bytes,
+                      r.wado_frame = $wado_frame,
+                      r.wado_quality = $wado_quality,
+                      r.wado_rows = $wado_rows,
+                      r.wado_columns = $wado_columns,
+                      r.wado_window_center = $wado_window_center,
+                      r.wado_window_width = $wado_window_width,
+                      r.wado_window_shape = $wado_window_shape,
+                      r.test_id = $test_id,
+                      r.Action = "CREATE",
+                      r.ActedAt = datetime({timezone: 'UTC'}),
+                      r.ActedBy = $ActedBy,
+                      r.CreatedAt = datetime({timezone: 'UTC'}),
+                      r.ExpiresAt = CASE WHEN $ExpiresAt IS NOT NULL THEN datetime($ExpiresAt) ELSE null END
+        ON MATCH SET  r.storage_uri = coalesce($storage_uri, r.storage_uri),
+                      r.file_size_bytes = coalesce($file_size_bytes, r.file_size_bytes),
+                      r.transfer_syntax_uid = coalesce($transfer_syntax_uid, r.transfer_syntax_uid),
+                      r.transfer_syntax_name = coalesce($transfer_syntax_name, r.transfer_syntax_name),
+                      r.test_id = coalesce($test_id, r.test_id),
+                      r.Action = "UPDATE",
+                      r.ActedAt = datetime({timezone: 'UTC'}),
+                      r.ActedBy = $ActedBy,
+                      r.UpdatedAt = datetime({timezone: 'UTC'})
+        RETURN r.id AS id, r.storage_uri AS storage_uri, r.transform_key AS transform_key
+        """
+        params = self._prepare_representation_params(rel)
+        records = await self.client.execute_query(query, params)
+        return records[0] if records else None
 
     async def get_patient_graph(
         self,
