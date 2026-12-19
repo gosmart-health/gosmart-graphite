@@ -299,6 +299,30 @@ class Settings(BaseSettings):
         description="Enable Neo4j database persistence for audit logs",
     )
 
+    # MCP Transport Security Settings
+    MCP_ENABLE_DNS_REBINDING_PROTECTION: bool = Field(
+        default=False,
+        description=(
+            "Enable MCP SDK DNS rebinding protection (Host/Origin header validation). "
+            "Disabled by default so remote LAN/Tailscale MCP clients can connect; "
+            "MCP endpoints remain protected by MCPAuthMiddleware."
+        ),
+    )
+    MCP_ALLOWED_HOSTS: str = Field(
+        default="127.0.0.1:*,localhost:*,[::1]:*",
+        description=(
+            "Comma-separated list of allowed Host header patterns when "
+            "MCP_ENABLE_DNS_REBINDING_PROTECTION is enabled (e.g. 'localhost:*,manabusb3.local:*')."
+        ),
+    )
+    MCP_ALLOWED_ORIGINS: str = Field(
+        default="http://127.0.0.1:*,http://localhost:*,http://[::1]:*",
+        description=(
+            "Comma-separated list of allowed Origin header patterns when "
+            "MCP_ENABLE_DNS_REBINDING_PROTECTION is enabled."
+        ),
+    )
+
 
 @lru_cache
 def get_settings() -> Settings:

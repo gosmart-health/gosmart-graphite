@@ -3,6 +3,7 @@ from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers, QueryParams
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
@@ -786,6 +787,18 @@ class MCPAuthMiddleware:
             _current_mcp_user.reset(token_ctx)
 
 
+def get_mcp_transport_security() -> TransportSecuritySettings:
+    """Build MCP TransportSecuritySettings from application settings."""
+    settings = get_settings()
+    allowed_hosts = [h.strip() for h in settings.MCP_ALLOWED_HOSTS.split(",") if h.strip()]
+    allowed_origins = [o.strip() for o in settings.MCP_ALLOWED_ORIGINS.split(",") if o.strip()]
+    return TransportSecuritySettings(
+        enable_dns_rebinding_protection=settings.MCP_ENABLE_DNS_REBINDING_PROTECTION,
+        allowed_hosts=allowed_hosts,
+        allowed_origins=allowed_origins,
+    )
+
+
 class DynamicMCPStreamableApp:
     """Dynamic ASGI wrapper around the MCP StreamableHTTP Starlette sub-app.
 
@@ -797,8 +810,16 @@ class DynamicMCPStreamableApp:
         self.mcp_server = mcp_server
         self._current_app: Optional[Any] = None
 
-    def refresh(self, streamable_http_path: str = "/") -> Any:
-        self._current_app = self.mcp_server.streamable_http_app(streamable_http_path=streamable_http_path)
+    def refresh(
+        self,
+        streamable_http_path: str = "/",
+        transport_security: Optional[TransportSecuritySettings] = None,
+    ) -> Any:
+        effective_security = transport_security if transport_security is not None else get_mcp_transport_security()
+        self._current_app = self.mcp_server.streamable_http_app(
+            streamable_http_path=streamable_http_path,
+            transport_security=effective_security,
+        )
         return self._current_app
 
     @property
@@ -816,14 +837,19 @@ dynamic_mcp_streamable_app = DynamicMCPStreamableApp(mcp)
 
 def get_mcp_sse_app(*args: Any, **kwargs: Any) -> Any:
     """Build and wrap the MCP SSE Starlette app with MCPAuthMiddleware."""
+    kwargs.setdefault("transport_security", get_mcp_transport_security())
     base_app = mcp.sse_app(*args, **kwargs)
     return MCPAuthMiddleware(base_app)
 
 
 def get_mcp_streamable_http_app(*args: Any, **kwargs: Any) -> Any:
     """Build and wrap the MCP StreamableHTTP Starlette app with MCPAuthMiddleware."""
-    if args or (kwargs and set(kwargs.keys()) - {"streamable_http_path"}):
+    if args or (kwargs and set(kwargs.keys()) - {"streamable_http_path", "transport_security"}):
+        kwargs.setdefault("transport_security", get_mcp_transport_security())
         base_app = mcp.streamable_http_app(*args, **kwargs)
         return MCPAuthMiddleware(base_app)
-    dynamic_mcp_streamable_app.refresh(kwargs.get("streamable_http_path", "/"))
+    dynamic_mcp_streamable_app.refresh(
+        streamable_http_path=kwargs.get("streamable_http_path", "/"),
+        transport_security=kwargs.get("transport_security"),
+    )
     return MCPAuthMiddleware(dynamic_mcp_streamable_app)

@@ -174,3 +174,115 @@ async def test_mcp_streamable_http_via_main_app_lifespan(offline_mcp_auth):
             )
             assert res_subsequent.status_code == 200
             assert "generate_mock_dicom" in res_subsequent.text
+
+
+@pytest.mark.anyio
+async def test_mcp_streamable_http_allows_remote_host_by_default(offline_mcp_auth, monkeypatch):
+    """Verify remote LAN/Tailscale Host headers succeed when DNS rebinding protection is disabled (default)."""
+    from gosmart_graphite.core.config import get_settings
+
+    monkeypatch.delenv("GOSMART_GS_MCP_ENABLE_DNS_REBINDING_PROTECTION", raising=False)
+    get_settings.cache_clear()
+    try:
+        streamable_app = get_mcp_streamable_http_app(streamable_http_path="/")
+        valid_token = create_access_token(
+            data={
+                "sub": "remote_user_1",
+                "email": "remote@gosmart.health",
+                "display_name": "Remote Agent",
+                "roles": ["PLATFORM_ADMIN"],
+            }
+        )
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "remote-test", "version": "1.0.0"},
+            },
+        }
+
+        async with mcp.session_manager.run():
+            for remote_host in ("manabusb3.local.:8086", "manabusb3.tailnet.ts.net:8086"):
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=streamable_app),
+                    base_url=f"http://{remote_host}",
+                ) as client:
+                    res = await client.post(
+                        f"/?token={valid_token}",
+                        json=init_payload,
+                        headers={
+                            "Host": remote_host,
+                            "Accept": "application/json, text/event-stream",
+                        },
+                    )
+                    assert res.status_code == 200
+                    assert "mcp-session-id" in res.headers
+    finally:
+        get_settings.cache_clear()
+
+
+@pytest.mark.anyio
+async def test_mcp_streamable_http_dns_rebinding_protection_opt_in(offline_mcp_auth, monkeypatch):
+    """Verify opt-in DNS rebinding protection enforces MCP_ALLOWED_HOSTS and rejects unlisted hosts with 421."""
+    from gosmart_graphite.core.config import get_settings
+
+    monkeypatch.setenv("GOSMART_GS_MCP_ENABLE_DNS_REBINDING_PROTECTION", "true")
+    monkeypatch.setenv("GOSMART_GS_MCP_ALLOWED_HOSTS", "127.0.0.1:*,manabusb3.local.:*")
+    get_settings.cache_clear()
+    try:
+        streamable_app = get_mcp_streamable_http_app(streamable_http_path="/")
+        valid_token = create_access_token(
+            data={
+                "sub": "strict_user_1",
+                "email": "strict@gosmart.health",
+                "display_name": "Strict Agent",
+                "roles": ["PLATFORM_ADMIN"],
+            }
+        )
+        init_payload = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "strict-test", "version": "1.0.0"},
+            },
+        }
+
+        async with mcp.session_manager.run():
+            # 1. Explicitly allowed remote host succeeds
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=streamable_app),
+                base_url="http://manabusb3.local.:8086",
+            ) as client:
+                res_allowed = await client.post(
+                    f"/?token={valid_token}",
+                    json=init_payload,
+                    headers={
+                        "Host": "manabusb3.local.:8086",
+                        "Accept": "application/json, text/event-stream",
+                    },
+                )
+                assert res_allowed.status_code == 200
+                assert "mcp-session-id" in res_allowed.headers
+
+            # 2. Unlisted host is rejected with HTTP 421
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=streamable_app),
+                base_url="http://evil.example.com:8086",
+            ) as client:
+                res_blocked = await client.post(
+                    f"/?token={valid_token}",
+                    json=init_payload,
+                    headers={
+                        "Host": "evil.example.com:8086",
+                        "Accept": "application/json, text/event-stream",
+                    },
+                )
+                assert res_blocked.status_code == 421
+    finally:
+        get_settings.cache_clear()

@@ -352,6 +352,7 @@ def mcp(
     host: str = typer.Option("0.0.0.0", "--host", "-h", help="Host for standalone MCP server"),
 ):
     """Run the Model Context Protocol (MCP) server directly via SSE, StreamableHTTP, or STDIO."""
+    from gosmart_graphite.service.mcp_service import get_mcp_transport_security
     from gosmart_graphite.service.mcp_service import mcp as mcp_instance
 
     mode = transport.lower()
@@ -360,10 +361,17 @@ def mcp(
         asyncio.run(mcp_instance.run_stdio_async())
     elif mode in ("streamable-http", "http", "streamable"):
         console.print(f"[cyan]Running standalone MCP StreamableHTTP Server on http://{host}:{port}/mcp ...[/cyan]")
-        asyncio.run(mcp_instance.run_streamable_http_async(host=host, port=port, streamable_http_path="/mcp"))
+        asyncio.run(
+            mcp_instance.run_streamable_http_async(
+                host=host,
+                port=port,
+                streamable_http_path="/mcp",
+                transport_security=get_mcp_transport_security(),
+            )
+        )
     else:
         console.print(f"[cyan]Running standalone MCP SSE Server on http://{host}:{port}/sse ...[/cyan]")
-        sse_starlette_app = mcp_instance.sse_app()
+        sse_starlette_app = mcp_instance.sse_app(transport_security=get_mcp_transport_security())
         uvicorn.run(sse_starlette_app, host=host, port=port)
 
 
