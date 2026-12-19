@@ -33,7 +33,7 @@ class Settings(BaseSettings):
 
     # Server Core Settings
     APP_NAME: str = Field(default="Gosmart.Health GRAPHITE", description="Application Name")
-    APP_VERSION: str = Field(default="0.1.0", description="API Version")
+    APP_VERSION: str = Field(default="0.1.2", description="API Version")
     DEBUG: bool = Field(default=False, description="Debug mode flag")
     DEV_MODE: bool = Field(
         default=False,
@@ -297,6 +297,30 @@ class Settings(BaseSettings):
     AUDIT_LOG_TO_DB: bool = Field(
         default=True,
         description="Enable Neo4j database persistence for audit logs",
+    )
+
+    # MCP Transport Security Settings
+    MCP_ENABLE_DNS_REBINDING_PROTECTION: bool = Field(
+        default=False,
+        description=(
+            "Enable MCP SDK DNS rebinding protection (Host/Origin header validation). "
+            "Disabled by default so remote LAN/Tailscale MCP clients can connect; "
+            "MCP endpoints remain protected by MCPAuthMiddleware."
+        ),
+    )
+    MCP_ALLOWED_HOSTS: str = Field(
+        default="127.0.0.1:*,localhost:*,[::1]:*",
+        description=(
+            "Comma-separated list of allowed Host header patterns when "
+            "MCP_ENABLE_DNS_REBINDING_PROTECTION is enabled (e.g. 'localhost:*,manabusb3.local:*')."
+        ),
+    )
+    MCP_ALLOWED_ORIGINS: str = Field(
+        default="http://127.0.0.1:*,http://localhost:*,http://[::1]:*",
+        description=(
+            "Comma-separated list of allowed Origin header patterns when "
+            "MCP_ENABLE_DNS_REBINDING_PROTECTION is enabled."
+        ),
     )
 
 

@@ -133,6 +133,14 @@ Supported URI schemes:
 | `GOSMART_GS_AUDIT_RETENTION_DAYS` | `365` | Audit log retention period in days |
 | `GOSMART_GS_AUDIT_LOG_TO_DB` | `true` | Enable Neo4j persistence for audit logs |
 
+## MCP Transport Security
+
+| Variable | Default | Description |
+|:---------|:--------|:------------|
+| `GOSMART_GS_MCP_ENABLE_DNS_REBINDING_PROTECTION` | `false` | Enable MCP SDK `Host`/`Origin` header validation (DNS rebinding protection). Disabled by default so remote LAN/Tailscale MCP clients can connect; MCP endpoints remain authenticated via `MCPAuthMiddleware`. |
+| `GOSMART_GS_MCP_ALLOWED_HOSTS` | `127.0.0.1:*,localhost:*,[::1]:*` | Comma-separated list of allowed `Host` header patterns when DNS rebinding protection is enabled (e.g. `localhost:*,manabusb3.local:*`). |
+| `GOSMART_GS_MCP_ALLOWED_ORIGINS` | `http://127.0.0.1:*,http://localhost:*,http://[::1]:*` | Comma-separated list of allowed `Origin` header patterns when DNS rebinding protection is enabled. |
+
 ## Cloud Storage Credentials (Optional)
 
 The storage service resolves credentials automatically from standard SDK

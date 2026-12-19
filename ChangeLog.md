@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Please be aware that this product is still in active development with
 > rapid development iterations and frequent breaking changes.
 
+## [0.1.2] - 2026-12-19
+
+### Added
+
+- **Configurable MCP Transport Security**: Added `GOSMART_GS_MCP_ENABLE_DNS_REBINDING_PROTECTION` (default `false`), `GOSMART_GS_MCP_ALLOWED_HOSTS`, and `GOSMART_GS_MCP_ALLOWED_ORIGINS` settings to `Settings` (`core/config.py`), wired into StreamableHTTP, SSE, and standalone CLI MCP transports via `get_mcp_transport_security()`.
+
+### Fixed
+
+- **Remote MCP Access (LAN / `.local` / Tailscale)**: Disabled the MCP Python SDK's loopback-only DNS rebinding protection by default so remote MCP clients connecting over LAN or Tailscale no longer receive HTTP 421 (`Invalid Host header`), while preserving `MCPAuthMiddleware` authentication and allowing operators to opt in to strict `Host`/`Origin` allowlisting (#16).
+
 ## [0.1.1] - 2026-11-23
 
 ### Added
