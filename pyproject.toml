@@ -1,6 +1,6 @@
 [project]
 name = "gosmart-graphite"
-version = "0.1.0"
+version = "0.1.2"
 description = "Gosmart.Health GRAPHITE — Graph-Based Clinical DICOM and FHIR Integrated Server"
 readme = "README.md"
 requires-python = ">=3.14"
