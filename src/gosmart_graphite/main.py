@@ -17,6 +17,7 @@ from gosmart_graphite.actor import (
     stop_dicom_actor,
     stop_embedding_actor,
     stop_fhir_actor,
+    stop_storage_migration_actor,
     stop_store_scu_actor,
     stop_transcode_actor,
 )
@@ -147,6 +148,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     stop_dicom_actor()
     stop_transcode_actor()
     stop_store_scu_actor()
+    stop_storage_migration_actor()
     stop_fhir_actor()
     stop_embedding_actor()
     stop_audit_actor()

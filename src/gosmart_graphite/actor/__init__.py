@@ -7,6 +7,11 @@ from gosmart_graphite.actor.embedding_actor import (
     stop_embedding_actor,
 )
 from gosmart_graphite.actor.fhir_actor import FhirActor, get_fhir_actor, notify_fhir, stop_fhir_actor
+from gosmart_graphite.actor.storage_migration_actor import (
+    StorageMigrationActor,
+    get_storage_migration_actor,
+    stop_storage_migration_actor,
+)
 from gosmart_graphite.actor.store_scu_actor import DicomStoreScuActor, get_store_scu_actor, stop_store_scu_actor
 from gosmart_graphite.actor.transcode_actor import (
     DicomTranscodeActor,
@@ -36,4 +41,7 @@ __all__ = [
     "get_embedding_actor",
     "stop_embedding_actor",
     "notify_embedding",
+    "StorageMigrationActor",
+    "get_storage_migration_actor",
+    "stop_storage_migration_actor",
 ]

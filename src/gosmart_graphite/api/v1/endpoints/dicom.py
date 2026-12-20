@@ -1,4 +1,5 @@
 import io
+from pathlib import Path
 from typing import Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
@@ -6,10 +7,13 @@ from pydantic import BaseModel
 
 from gosmart_graphite.actor.dicom_ingestion_actor import get_dicom_actor
 from gosmart_graphite.core.auth_dependency import get_current_group_context, get_current_user
+from gosmart_graphite.core.config import get_settings
 from gosmart_graphite.model.actor_message import DicomIngestionMessage, DicomMockIngestionMessage
 from gosmart_graphite.model.dicom import DicomIngestResponse
+from gosmart_graphite.model.media import StorageScheme
 from gosmart_graphite.service.dicom_service import dicom_service
 from gosmart_graphite.service.graph_service import graph_service
+from gosmart_graphite.service.media_service import media_service
 from gosmart_graphite.service.pynetdicom_service import pynetdicom_service
 
 router = APIRouter(
@@ -55,9 +59,29 @@ async def upload_dicom_file(
 
         if async_actor:
             actor = get_dicom_actor()
+            parsed_uri = media_service.parse_uri(storage_uri)
+            if parsed_uri.scheme == StorageScheme.FILE:
+                actor_file_path = parsed_uri.fsspec_path
+                actor_storage_root = None
+            else:
+                # Stage locally so DicomIngestionActor can parse Part-10 headers from disk,
+                # while keeping the configured cloud storage_uri as the final destination.
+                import tempfile
+
+                staging_dir = Path(get_settings().DICOM_STAGING_DIR)
+                staging_dir.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=staging_dir, suffix=".dcm", prefix=f"{hierarchy.instance.sop_instance_uid}_", delete=False
+                ) as tmp_f:
+                    tmp_f.write(content)
+                    actor_file_path = tmp_f.name
+                actor_storage_root = get_settings().STORAGE_ROOT_URI
+
             actor.tell(
                 DicomIngestionMessage(
-                    file_path=storage_uri.replace("file://", ""),
+                    file_path=actor_file_path,
+                    storage_root_uri=actor_storage_root,
+                    cleanup_source=parsed_uri.scheme != StorageScheme.FILE,
                     test_id=test_id,
                     acted_by="api_actor",
                 )

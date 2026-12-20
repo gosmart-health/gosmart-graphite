@@ -53,6 +53,15 @@ object stores.
 | Variable | Default | Description |
 |:---------|:--------|:------------|
 | `GOSMART_GS_STORAGE_ROOT_URI` | `file:///tmp/gosmart_dicom_storage` | Storage root URI (`file://`, `gs://`, `s3://`, `az://`, UNC share) |
+| `GOSMART_GS_STORAGE_MIGRATION_MAX_WORKERS` | `4` | Worker thread count for `StorageMigrationActor` |
+| `GOSMART_GS_STORAGE_MIGRATION_CHUNK_BYTES` | `8388608` | Streaming chunk size in bytes for storage migration (8 MiB) |
+| `GOSMART_GS_STORAGE_MIGRATION_VERIFY_MODE` | `zero_egress` | Default verification mode (`zero_egress` or `sha256_readback`) |
+| `GOSMART_GS_STORAGE_MIGRATION_MAX_RETRIES` | `3` | Max transient-error retries per migrated object |
+| `GOSMART_GS_STORAGE_MIGRATION_RETRY_BACKOFF_SEC` | `2.0` | Base exponential backoff delay in seconds between retries |
+| `GOSMART_GS_STORAGE_MIGRATION_MAX_BANDWIDTH_MBPS` | `0.0` | Optional bandwidth throttle in Mbps (`0` = unlimited) |
+| `GOSMART_GS_STORAGE_MIGRATION_DELETE_SOURCE_DEFAULT` | `false` | Default `delete_source` behavior (kept `false` to prevent data loss) |
+| `GOSMART_GS_STORAGE_MIGRATION_BATCH_SIZE` | `100` | Neo4j pagination batch size for migration queries |
+| `GOSMART_GS_STORAGE_MIGRATION_ALLOW_LOCAL_ROOTS` | `""` | Comma-separated allowlist of local roots for migration (empty defaults to `STORAGE_ROOT_URI` + active `DICOMConfiguration` local roots) |
 | `GOSMART_GS_DICOM_STAGING_DIR` | `<tmp>/gosmart_graphite/staging` | Local temporary staging directory for incoming DICOM `C-STORE` capture before actor ingestion |
 
 Supported URI schemes:
@@ -149,5 +158,5 @@ environment variables (or their `GOSMART_GS_*`-prefixed equivalents):
 | Provider | Variables |
 |:---------|:----------|
 | **GCP** | `GOOGLE_APPLICATION_CREDENTIALS` (JSON key file path), `GOOGLE_CLOUD_PROJECT` / `GCP_PROJECT`, `GCS_ENDPOINT_URL` (emulator host) |
-| **AWS** | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION` / `AWS_REGION`, `AWS_ENDPOINT_URL` |
+| **AWS** | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`, `AWS_DEFAULT_REGION` / `AWS_REGION`, `AWS_PROFILE`, `AWS_ENDPOINT_URL` |
 | **Azure** | `AZURE_STORAGE_CONNECTION_STRING`, `AZURE_STORAGE_ACCOUNT_NAME`, `AZURE_STORAGE_ACCOUNT_KEY`, `AZURE_STORAGE_SAS_TOKEN` |

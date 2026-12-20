@@ -3,6 +3,7 @@ from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers, QueryParams
 from starlette.responses import JSONResponse
@@ -664,6 +665,149 @@ async def store_scu(
     )
     logger.info("mcp_store_scu_executed", destination_aet=destination_aet, result=res)
     return res
+
+
+@mcp.tool()
+async def plan_storage_migration(
+    source_root_uri: str,
+    dest_root_uri: str,
+    group_id: Optional[str] = None,
+    study_instance_uid: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Dry-run plan for migrating media assets between local and cloud storage (Admin only)."""
+    from gosmart_graphite.service.storage_migration_service import storage_migration_service
+
+    check_mcp_admin_role()
+    resp = storage_migration_service.plan_migration_sync(
+        source_root_uri,
+        dest_root_uri,
+        group_id=group_id,
+        study_instance_uid=study_instance_uid,
+        include_tests=include_tests,
+        test_id=test_id,
+    )
+    return resp.model_dump(mode="json")
+
+
+@mcp.tool()
+async def start_storage_migration(
+    source_root_uri: str,
+    dest_root_uri: str,
+    verify_mode: str = "zero_egress",
+    delete_source: bool = False,
+    invalidate_representations: bool = True,
+    max_workers: Optional[int] = None,
+    group_id: Optional[str] = None,
+    study_instance_uid: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    acted_by: str = "mcp_agent",
+) -> Dict[str, Any]:
+    """Start an asynchronous local <-> cloud storage migration job (Admin only). Returns job_id."""
+    from gosmart_graphite.actor.storage_migration_actor import get_storage_migration_actor
+    from gosmart_graphite.model.storage_migration import VerifyMode
+    from gosmart_graphite.service.storage_migration_service import storage_migration_service
+
+    check_mcp_admin_role()
+    effective_acted_by = acted_by if acted_by != "mcp_agent" else get_current_mcp_acted_by(fallback="mcp_agent")
+    mode = VerifyMode(verify_mode.strip().lower())
+    canon_src, canon_dst, _ = storage_migration_service.validate_migration_pair(source_root_uri, dest_root_uri)
+    storage_migration_service.preflight_check_destination_sync(canon_dst)
+    job = storage_migration_service.create_job_sync(
+        canon_src,
+        canon_dst,
+        verify_mode=mode,
+        delete_source=delete_source,
+        invalidate_representations=invalidate_representations,
+        group_id=group_id,
+        study_instance_uid=study_instance_uid,
+        acted_by=effective_acted_by,
+        test_id=test_id,
+    )
+    actor = get_storage_migration_actor()
+    res = actor.ask(
+        {
+            "type": "START_JOB",
+            "job_id": job.id,
+            "max_workers": max_workers,
+            "acted_by": effective_acted_by,
+            "include_tests": include_tests,
+            "test_id": test_id,
+            "blocking": False,
+        },
+        timeout=10.0,
+    )
+    return {"success": True, "job_id": job.id, "job": res.get("job")}
+
+
+@mcp.tool()
+async def get_storage_migration_status(
+    job_id: str,
+    include_failures: bool = False,
+) -> Dict[str, Any]:
+    """Get status, counters, and optional failure details for a storage migration job (Admin only)."""
+    from gosmart_graphite.service.storage_migration_service import storage_migration_service
+
+    check_mcp_admin_role()
+    job = storage_migration_service.get_job_sync(job_id)
+    if not job:
+        raise ToolError(f"Migration job not found: {job_id}")
+    result: Dict[str, Any] = {"success": True, "job": job}
+    if include_failures:
+        result["failures"] = storage_migration_service.list_failures_sync(job_id)
+    return result
+
+
+@mcp.tool()
+async def control_storage_migration(
+    job_id: str,
+    action: str,
+    acted_by: str = "mcp_agent",
+) -> Dict[str, Any]:
+    """Control a storage migration job: pause, resume, cancel, or retry_failed (Admin only)."""
+    from gosmart_graphite.actor.storage_migration_actor import get_storage_migration_actor
+
+    check_mcp_admin_role()
+    effective_acted_by = acted_by if acted_by != "mcp_agent" else get_current_mcp_acted_by(fallback="mcp_agent")
+    action_map = {
+        "pause": "PAUSE_JOB",
+        "resume": "RESUME_JOB",
+        "cancel": "CANCEL_JOB",
+        "retry_failed": "RETRY_FAILED",
+    }
+    msg_type = action_map.get(action.strip().lower())
+    if not msg_type:
+        raise ToolError(f"Invalid action '{action}'. Must be one of: pause, resume, cancel, retry_failed")
+    actor = get_storage_migration_actor()
+    res = actor.ask(
+        {"type": msg_type, "job_id": job_id, "acted_by": effective_acted_by, "blocking": False},
+        timeout=10.0,
+    )
+    if not res.get("success"):
+        raise ToolError(res.get("error", f"Failed to execute {action} on job {job_id}"))
+    return res
+
+
+@mcp.tool()
+async def reconcile_storage_migration(
+    source_root_uri: str,
+    dest_root_uri: str,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Reconcile Neo4j :Instance records against source and destination storage (Admin only)."""
+    from gosmart_graphite.service.storage_migration_service import storage_migration_service
+
+    check_mcp_admin_role()
+    resp = storage_migration_service.reconcile_sync(
+        source_root_uri,
+        dest_root_uri,
+        include_tests=include_tests,
+        test_id=test_id,
+    )
+    return resp.model_dump(mode="json")
 
 
 # -----------------------------------------------------------------------------
