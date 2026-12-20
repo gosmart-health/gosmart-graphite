@@ -12,7 +12,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from gosmart_graphite.actor.audit_actor import record_audit
 from gosmart_graphite.actor.dicom_ingestion_actor import get_dicom_actor
-from gosmart_graphite.core.auth_dependency import get_current_group_context, get_current_user
+from gosmart_graphite.core.auth_dependency import (
+    get_current_group_context,
+    get_current_user,
+)
+from gosmart_graphite.core.auth_dependency import (
+    resolve_accessible_group_ids as _resolve_accessible_group_ids,
+)
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.model.actor_message import (
     DicomAssociationReleasedMessage,
@@ -40,30 +46,6 @@ def _get_actor_context(request: Request) -> tuple[str, str, Optional[str]]:
     actor = f"{user_id}@{client_host}" if user_id != "anonymous" else f"client:{client_host}"
     test_id = request.headers.get("X-Test-ID")
     return actor_id, actor, test_id
-
-
-async def _resolve_accessible_group_ids(
-    current_user: Dict[str, Any],
-    group_context: Optional[Dict[str, Any]],
-) -> Optional[List[str]]:
-    """Resolve effective accessible group IDs based on user roles and group context.
-
-    Returns None for platform admins with no explicit group header (unrestricted scope),
-    or a list of Group IDs the user is permitted to view.
-    """
-    system_roles = [str(r).upper() for r in current_user.get("system_roles", [])]
-    if "PLATFORM_ADMIN" in system_roles or "ADMIN" in system_roles:
-        if group_context and group_context.get("id"):
-            closure = await group_service.get_group_hierarchy_closure(group_context["id"])
-            return [g["id"] for g in closure] if closure else [group_context["id"]]
-        return None  # Global cross-organization access
-
-    if group_context and group_context.get("id"):
-        closure = await group_service.get_group_hierarchy_closure(group_context["id"])
-        return [g["id"] for g in closure] if closure else [group_context["id"]]
-
-    effective_groups = await group_service.get_effective_accessible_groups(current_user["id"])
-    return [g["id"] for g in effective_groups] if effective_groups else []
 
 
 def _extract_dicom_payloads(content_type: str, body: bytes) -> List[bytes]:

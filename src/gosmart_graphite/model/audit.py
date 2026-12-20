@@ -73,6 +73,7 @@ class AuditAction(str, Enum):
     DICOM_C_MOVE_REQUESTED = "DICOM C-MOVE Requested"
     DICOM_C_GET_EXECUTED = "DICOM C-GET Executed"
     DICOM_INSTANCE_TRANSCODED = "DICOM Instance Transcoded"
+    DICOM_INSTANCE_DUMPED = "DICOM Instance Dumped"
 
     # Ingestion & Clinical Data Actions
     STUDY_INGESTED = "Study Ingested"

@@ -1,13 +1,22 @@
 import io
-from typing import Optional
+from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import BaseModel
 
 from gosmart_graphite.actor.dicom_ingestion_actor import get_dicom_actor
-from gosmart_graphite.core.auth_dependency import get_current_group_context, get_current_user
+from gosmart_graphite.core.auth_dependency import (
+    get_current_group_context,
+    get_current_user,
+    resolve_accessible_group_ids,
+)
 from gosmart_graphite.model.actor_message import DicomIngestionMessage, DicomMockIngestionMessage
 from gosmart_graphite.model.dicom import DicomIngestResponse
+from gosmart_graphite.service.dicom_dump_service import (
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_VALUE_LENGTH,
+    get_instance_dicom_dump_markdown,
+)
 from gosmart_graphite.service.dicom_service import dicom_service
 from gosmart_graphite.service.graph_service import graph_service
 from gosmart_graphite.service.pynetdicom_service import pynetdicom_service
@@ -152,3 +161,56 @@ async def dicom_c_echo(req: EchoRequest):
         called_aet=req.called_aet,
     )
     return result
+
+
+@router.get(
+    "/instances/{sop_instance_uid}/dump",
+    response_class=Response,
+    responses={
+        200: {"content": {"text/markdown": {}}, "description": "Markdown table DICOM dump"},
+        404: {"description": "DICOM instance not found or not accessible"},
+    },
+)
+async def dump_dicom_instance(
+    request: Request,
+    sop_instance_uid: str,
+    max_value_length: int = Query(
+        default=DEFAULT_MAX_VALUE_LENGTH,
+        ge=1,
+        le=1024,
+        description="Max characters for non-binary values",
+    ),
+    include_private: bool = Query(default=True, description="Include private DICOM tags"),
+    include_file_meta: bool = Query(default=True, description="Include File Meta Information (0002,xxxx) tags"),
+    max_depth: Optional[int] = Query(
+        default=DEFAULT_MAX_DEPTH,
+        ge=1,
+        le=64,
+        description="Maximum sequence nesting depth",
+    ),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+    group_context: Optional[Dict[str, Any]] = Depends(get_current_group_context),
+) -> Response:
+    """Return a Markdown table dump of a single DICOM SOP Instance."""
+    accessible_group_ids = await resolve_accessible_group_ids(current_user, group_context)
+    user_id = current_user.get("id") or "anonymous"
+    client_host = request.client.host if request.client else "unknown"
+    test_id = request.headers.get("X-Test-ID")
+
+    markdown = await get_instance_dicom_dump_markdown(
+        sop_instance_uid=sop_instance_uid,
+        accessible_group_ids=accessible_group_ids,
+        include_file_meta=include_file_meta,
+        include_private=include_private,
+        max_value_length=max_value_length,
+        max_depth=max_depth,
+        actor_id=f"user:{user_id}",
+        actor=f"{user_id}@{client_host}",
+        test_id=test_id,
+    )
+    if markdown is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"DICOM instance '{sop_instance_uid}' not found",
+        )
+    return Response(content=markdown, media_type="text/markdown; charset=utf-8", status_code=200)

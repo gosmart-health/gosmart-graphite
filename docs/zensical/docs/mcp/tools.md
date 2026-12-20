@@ -11,6 +11,7 @@ to hold the **PLATFORM_ADMIN** role (marked :material-shield-lock: **admin**).
 | `health_check` | Check system health (Neo4j, Pykka actor, storage URI). | — |
 | `generate_mock_dicom` | Generate a realistic mock DICOM file, store it locally, and index it into Neo4j. | `patient_id`, `patient_name`, `modality`, `study_description` |
 | `ingest_dicom_file` | Parse and ingest a local DICOM file into the graph and storage root. | `file_path`, `use_actor` |
+| `dump_dicom_instance` | Dump a single DICOM SOP Instance as a Markdown table (`Tag`, `VR`, `Length`, `Data`, `Description`) with `>` / `>>` sequence nesting. | `sop_instance_uid`, `max_value_length`, `include_private`, `include_file_meta`, `max_depth` |
 | `echo_scu` | Test network connectivity to a DICOM SCP using C-ECHO. | `host`, `port`, `calling_aet`, `called_aet` |
 | `store_scu` | Send DICOM instance(s) or query-matched instances to a remote AE via the Store SCU actor. | `destination_aet`, optional `study/series/sop` UIDs or `patient_id` to auto-match, `host`, `port`, `calling_aet`, `timeout` |
 
