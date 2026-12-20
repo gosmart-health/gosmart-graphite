@@ -21,10 +21,18 @@ class DicomService:
         self.settings = settings or get_settings()
 
     def get_storage_path(self) -> Path:
-        """Resolve the local filesystem path from STORAGE_ROOT_URI."""
+        """Resolve the local filesystem path from STORAGE_ROOT_URI.
+
+        Raises ValueError if STORAGE_ROOT_URI points to a cloud object store.
+        """
         uri = self.settings.STORAGE_ROOT_URI
+        if uri.lower().startswith(("gs://", "gcs://", "s3://", "s3a://", "az://", "azure://", "abfs://", "abfss://")):
+            raise ValueError(
+                f"STORAGE_ROOT_URI points to cloud storage ({uri}); local Path is unavailable. "
+                "Use media_service instead."
+            )
         if uri.startswith("file://"):
-            local_path = Path(uri.replace("file://", ""))
+            local_path = Path(uri[7:])
         else:
             local_path = Path(uri)
         local_path.mkdir(parents=True, exist_ok=True)

@@ -11,6 +11,7 @@ from rich.table import Table
 
 from gosmart_graphite.actor.dicom_ingestion_actor import get_dicom_actor, stop_dicom_actor
 from gosmart_graphite.cli.configure import configure_app
+from gosmart_graphite.cli.migrate import migrate_app
 from gosmart_graphite.core.config import get_settings
 from gosmart_graphite.core.logging import get_logger, setup_logging
 from gosmart_graphite.db.neo4j import neo4j_client
@@ -27,6 +28,7 @@ cli_app = typer.Typer(
     add_completion=False,
 )
 cli_app.add_typer(configure_app, name="configure")
+cli_app.add_typer(migrate_app, name="migrate")
 console = Console()
 
 
