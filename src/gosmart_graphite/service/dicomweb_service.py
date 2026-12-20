@@ -360,6 +360,21 @@ class DicomWebService:
                 return p
         return None
 
+    def find_instance_storage_info(
+        self,
+        sop_uid: str,
+        study_uid: Optional[str] = None,
+        series_uid: Optional[str] = None,
+        accessible_group_ids: Optional[List[str]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Public wrapper resolving instance metadata and storage_uri with ReBAC scoping."""
+        return self._find_instance_storage_info(
+            study_uid=study_uid,
+            series_uid=series_uid,
+            sop_uid=sop_uid,
+            accessible_group_ids=accessible_group_ids,
+        )
+
     def _find_instance_storage_info(
         self,
         study_uid: Optional[str] = None,

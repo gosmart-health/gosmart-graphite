@@ -15,6 +15,7 @@ resolves them to [MCP tools](tools.md).
 | "Is the server healthy?" | `health_check` |
 | "Generate a mock CT study for patient PT-DEMO-001." | `generate_mock_dicom` |
 | "Ingest the DICOM file at /data/head.dcm." | `ingest_dicom_file` |
+| "Show me a dump of SOP instance 2.25.123..." | `dump_dicom_instance` |
 | "Ping the PACS at 192.168.1.50:104." | `echo_scu` |
 | "Send this study to the PACS." | `store_scu` |
 | "List the first 10 patients." | `list_patients` |
@@ -43,6 +44,17 @@ resolves them to [MCP tools](tools.md).
 ```text
 "Ingest the DICOM file at /data/incoming/head-001.dcm."
 → ingest_dicom_file(file_path="/data/incoming/head-001.dcm", use_actor=True)
+```
+
+```text
+"Give me a dump of SOP instance 2.25.10986282349447326157620829373816019196."
+→ dump_dicom_instance(sop_instance_uid="2.25.10986282349447326157620829373816019196")
+```
+
+```text
+"Show me a dump of instance 2.25.10986282349447326157620829373816019196 without private tags."
+→ dump_dicom_instance(sop_instance_uid="2.25.10986282349447326157620829373816019196",
+                      include_private=False)
 ```
 
 ```text

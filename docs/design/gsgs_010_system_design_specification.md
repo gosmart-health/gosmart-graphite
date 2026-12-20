@@ -166,8 +166,11 @@ graph TD
   - QIDO-RS: Fast query engine for Studies, Series, and Instances directly from graph node properties, computing live series/instance counts and modalities via relationship traversal.
   - WADO-RS: Single instance Part-10 file retrieval and multipart/related bulk retrieval for studies and series by resolving `storage_uri` via `media_service`.
   - STOW-RS: Ingestion endpoint supporting raw binary and `multipart/related` payloads with blackbox persistence and instance provenance tracking.
+* **`dicom_dump_service.py`**:
+  - Parses stored DICOM Part-10 objects (via `dicomweb_service.find_instance_storage_info` and async `media_service.read`) into a GitHub-Flavored Markdown table (`Tag`, `VR`, `Length`, `Data`, `Description`) with exact wire byte lengths, `>`/`>>` nested sequence prefixes, `Item #N` separator rows, binary VR skipping, private creator resolution, ReBAC scoping, and `AuditAction.DICOM_INSTANCE_DUMPED` auditing.
+  - Exposed via `GET /api/v1/dicom/instances/{sop_instance_uid}/dump` (`text/markdown; charset=utf-8`) and MCP tool `dump_dicom_instance`.
 * **`mcp_service.py`**:
-  - Exposes administrative and diagnostic MCP tools: `health_check`, `generate_mock_dicom`, `ingest_dicom_file`, `list_patients`, `get_patient_graph`, `soft_delete_relationship`, `restore_relationship`, `execute_cypher`, `echo_scu`, `get_system_info`, `update_system_info`, `bootstrap_system_defaults`, `list_dicom_configurations`, `get_dicom_configuration`, `create_dicom_configuration`, `update_dicom_configuration`, `delete_dicom_configuration`, `restore_dicom_configuration`, `list_llm_configurations`, `get_llm_configuration`, `upsert_llm_configuration`, `assign_llm_configuration_to_group`, `dissociate_llm_configuration_from_group`, `delete_llm_configuration`, `restore_llm_configuration`.
+  - Exposes administrative and diagnostic MCP tools: `health_check`, `generate_mock_dicom`, `ingest_dicom_file`, `dump_dicom_instance`, `list_patients`, `get_patient_graph`, `soft_delete_relationship`, `restore_relationship`, `execute_cypher`, `echo_scu`, `get_system_info`, `update_system_info`, `bootstrap_system_defaults`, `list_dicom_configurations`, `get_dicom_configuration`, `create_dicom_configuration`, `update_dicom_configuration`, `delete_dicom_configuration`, `restore_dicom_configuration`, `list_llm_configurations`, `get_llm_configuration`, `upsert_llm_configuration`, `assign_llm_configuration_to_group`, `dissociate_llm_configuration_from_group`, `delete_llm_configuration`, `restore_llm_configuration`.
 
 
 ### 3.5 Actor Subsystem (`actor/`)

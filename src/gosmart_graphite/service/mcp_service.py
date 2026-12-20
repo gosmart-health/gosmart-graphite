@@ -3,12 +3,17 @@ from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers, QueryParams
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
-from gosmart_graphite.core.auth_dependency import reset_active_group_id, set_active_group_id
+from gosmart_graphite.core.auth_dependency import (
+    reset_active_group_id,
+    resolve_accessible_group_ids,
+    set_active_group_id,
+)
 from gosmart_graphite.core.config import get_settings
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.core.security import decode_token
@@ -19,6 +24,11 @@ from gosmart_graphite.model.dicom_config import (
 )
 from gosmart_graphite.model.llm_config import LLMConfigCreateRequest
 from gosmart_graphite.model.system import SystemUpdateRequest
+from gosmart_graphite.service.dicom_dump_service import (
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_VALUE_LENGTH,
+    get_instance_dicom_dump_markdown,
+)
 from gosmart_graphite.service.dicom_service import dicom_service
 from gosmart_graphite.service.graph_service import graph_service
 from gosmart_graphite.service.llm_config_service import llm_config_service
@@ -162,6 +172,46 @@ async def ingest_dicom_file(file_path: str, use_actor: bool = True) -> Dict[str,
     }
     logger.info("mcp_file_ingested", file_path=file_path, patient_id=hierarchy.patient.patient_id)
     return result
+
+
+@mcp.tool()
+async def dump_dicom_instance(
+    sop_instance_uid: str,
+    max_value_length: int = DEFAULT_MAX_VALUE_LENGTH,
+    include_private: bool = True,
+    include_file_meta: bool = True,
+    max_depth: Optional[int] = DEFAULT_MAX_DEPTH,
+) -> str:
+    """Dump a DICOM SOP Instance as a Markdown table of Tag, VR, Length, Data, and dictionary Description.
+
+    Nested sequences use '>' and '>>' prefixes in front of tags following the DICOM standard convention.
+    Binary VRs (e.g. Pixel Data) are summarized by byte length without raw bytes.
+    Use when the user asks "Give me a dump of SOP instance <uid>", "Show me a dump of instance <uid>",
+    or wants to inspect the DICOM tags/header of a specific SOP Instance UID.
+    """
+    user = get_current_mcp_user()
+    group_id = get_current_mcp_group()
+    accessible_group_ids: Optional[List[str]] = None
+    if user is not None:
+        group_context = {"id": group_id} if group_id else None
+        accessible_group_ids = await resolve_accessible_group_ids(user, group_context)
+
+    acted_by = get_current_mcp_acted_by(fallback="mcp_agent")
+    markdown = await get_instance_dicom_dump_markdown(
+        sop_instance_uid=sop_instance_uid,
+        accessible_group_ids=accessible_group_ids,
+        include_file_meta=include_file_meta,
+        include_private=include_private,
+        max_value_length=max_value_length,
+        max_depth=max_depth,
+        actor_id=acted_by,
+        actor=acted_by,
+    )
+    if markdown is None:
+        raise ToolError(f"DICOM instance '{sop_instance_uid}' not found or not accessible")
+
+    logger.info("mcp_dump_dicom_instance_executed", sop_instance_uid=sop_instance_uid)
+    return markdown
 
 
 @mcp.tool()
