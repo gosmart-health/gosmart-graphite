@@ -163,6 +163,30 @@ async def get_current_group_context(
     return matched
 
 
+async def resolve_accessible_group_ids(
+    current_user: Dict[str, Any],
+    group_context: Optional[Dict[str, Any]],
+) -> Optional[List[str]]:
+    """Resolve effective accessible group IDs based on user roles and group context.
+
+    Returns None for platform admins with no explicit group header (unrestricted scope),
+    or a list of Group IDs the user is permitted to view.
+    """
+    system_roles = [str(r).upper() for r in current_user.get("system_roles", [])]
+    if "PLATFORM_ADMIN" in system_roles or "ADMIN" in system_roles:
+        if group_context and group_context.get("id"):
+            closure = await group_service.get_group_hierarchy_closure(group_context["id"])
+            return [g["id"] for g in closure] if closure else [group_context["id"]]
+        return None  # Global cross-organization access
+
+    if group_context and group_context.get("id"):
+        closure = await group_service.get_group_hierarchy_closure(group_context["id"])
+        return [g["id"] for g in closure] if closure else [group_context["id"]]
+
+    effective_groups = await group_service.get_effective_accessible_groups(current_user["id"])
+    return [g["id"] for g in effective_groups] if effective_groups else []
+
+
 def require_roles(allowed_roles: List[str]) -> Callable:
     """Dependency factory checking that current_user has at least one of the allowed roles.
 

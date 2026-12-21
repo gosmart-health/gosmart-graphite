@@ -33,7 +33,7 @@ class Settings(BaseSettings):
 
     # Server Core Settings
     APP_NAME: str = Field(default="Gosmart.Health GRAPHITE", description="Application Name")
-    APP_VERSION: str = Field(default="0.1.2", description="API Version")
+    APP_VERSION: str = Field(default="0.1.3", description="API Version")
     DEBUG: bool = Field(default=False, description="Debug mode flag")
     DEV_MODE: bool = Field(
         default=False,
@@ -164,6 +164,53 @@ class Settings(BaseSettings):
         description="Local temporary staging directory for incoming DICOM C-STORE capture before actor ingestion",
     )
 
+    # Storage Migration Settings (local <-> cloud)
+    STORAGE_MIGRATION_MAX_WORKERS: int = Field(
+        default=4,
+        ge=1,
+        description="Worker pool size for StorageMigrationActor",
+    )
+    STORAGE_MIGRATION_CHUNK_BYTES: int = Field(
+        default=8 * 1024 * 1024,
+        ge=64 * 1024,
+        description="Streaming chunk size in bytes for storage migration (default: 8 MiB)",
+    )
+    STORAGE_MIGRATION_VERIFY_MODE: str = Field(
+        default="zero_egress",
+        description="Default integrity verification mode: 'zero_egress' or 'sha256_readback'",
+    )
+    STORAGE_MIGRATION_MAX_RETRIES: int = Field(
+        default=3,
+        ge=0,
+        description="Maximum transient-error retries per object during storage migration",
+    )
+    STORAGE_MIGRATION_RETRY_BACKOFF_SEC: float = Field(
+        default=2.0,
+        gt=0.0,
+        description="Base exponential backoff delay in seconds between storage migration retries",
+    )
+    STORAGE_MIGRATION_MAX_BANDWIDTH_MBPS: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Optional bandwidth throttle in Mbps for storage migration (0 = unlimited)",
+    )
+    STORAGE_MIGRATION_DELETE_SOURCE_DEFAULT: bool = Field(
+        default=False,
+        description="Default delete_source flag for storage migrations (kept False to prevent data loss)",
+    )
+    STORAGE_MIGRATION_BATCH_SIZE: int = Field(
+        default=100,
+        ge=1,
+        description="Neo4j pagination batch size for storage migration queries",
+    )
+    STORAGE_MIGRATION_ALLOW_LOCAL_ROOTS: str = Field(
+        default="",
+        description=(
+            "Comma-separated allowlist of local filesystem roots permitted for storage migration "
+            "(empty defaults to STORAGE_ROOT_URI + active DICOMConfiguration storage_root_uri roots)"
+        ),
+    )
+
     # Cloud Storage Credentials & Endpoints (Supports both standard SDK env vars and GOSMART_GS_ prefix)
     GOOGLE_APPLICATION_CREDENTIALS: Optional[SecretStr] = Field(
         default=None,
@@ -200,6 +247,11 @@ class Settings(BaseSettings):
         default=None,
         validation_alias=AliasChoices("AWS_DEFAULT_REGION", "AWS_REGION", "GOSMART_GS_AWS_DEFAULT_REGION"),
         description="AWS Region name",
+    )
+    AWS_PROFILE: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("AWS_PROFILE", "GOSMART_GS_AWS_PROFILE"),
+        description="AWS shared credentials profile name",
     )
     AWS_ENDPOINT_URL: Optional[str] = Field(
         default=None,

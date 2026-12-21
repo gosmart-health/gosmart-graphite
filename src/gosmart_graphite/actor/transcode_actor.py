@@ -55,14 +55,19 @@ class DicomTranscodeWorkerActor(pykka.ThreadingActor):
         self.settings = get_settings()
 
     def on_receive(self, message: Dict[str, Any]) -> Any:
-        msg_type = str(message.get("type", "")).upper()
-        if msg_type == "PING":
-            return {"status": "PONG", "worker_id": self.worker_id}
-        if msg_type == "GET_OR_TRANSCODE_DICOM":
-            return self._handle_transcode_dicom(message)
-        if msg_type == "GET_OR_RENDER_WADO_JPEG":
-            return self._handle_render_wado_jpeg(message)
-        return {"success": False, "error": f"Unknown message type: {msg_type}"}
+        done_event: Optional[threading.Event] = message.get("_done_event")
+        try:
+            msg_type = str(message.get("type", "")).upper()
+            if msg_type == "PING":
+                return {"status": "PONG", "worker_id": self.worker_id}
+            if msg_type == "GET_OR_TRANSCODE_DICOM":
+                return self._handle_transcode_dicom(message)
+            if msg_type == "GET_OR_RENDER_WADO_JPEG":
+                return self._handle_render_wado_jpeg(message)
+            return {"success": False, "error": f"Unknown message type: {msg_type}"}
+        finally:
+            if done_event is not None:
+                done_event.set()
 
     def _handle_transcode_dicom(self, message: Dict[str, Any]) -> Dict[str, Any]:
         sop_uid: str = str(message.get("sop_instance_uid") or "")
@@ -83,7 +88,7 @@ class DicomTranscodeWorkerActor(pykka.ThreadingActor):
 
         # 1. Check Neo4j :HAS_REPRESENTATION cache first for cacheable compressed targets
         if is_cacheable and sop_uid:
-            cached_rep = graph_service.get_cached_representation_sync(sop_uid, transform_key)
+            cached_rep = graph_service.get_cached_representation_sync(sop_uid, transform_key, include_wado_fields=False)
             if cached_rep and cached_rep.get("storage_uri"):
                 cached_uri = cached_rep["storage_uri"]
                 try:
@@ -343,7 +348,7 @@ class DicomTranscodeActor(pykka.ThreadingActor):
         self.pool_size = pool_size or getattr(self.settings, "DICOM_TRANSCODE_MAX_WORKERS", 4)
         self.workers: List[pykka.ActorRef] = []
         self._worker_index = 0
-        self._inflight: Dict[Tuple[str, str], pykka.Future[Dict[str, Any]]] = {}
+        self._inflight: Dict[Tuple[str, str], Tuple[pykka.Future[Dict[str, Any]], threading.Event]] = {}
 
     def on_start(self) -> None:
         for i in range(self.pool_size):
@@ -391,14 +396,21 @@ class DicomTranscodeActor(pykka.ThreadingActor):
 
         key = self._coalesce_key(payload)
         if key is not None and key in self._inflight:
-            return self._inflight[key]
+            existing_fut, existing_done = self._inflight[key]
+            if not existing_done.is_set():
+                return existing_fut
+            self._inflight.pop(key, None)
+
+        done_event = threading.Event()
+        worker_payload = dict(payload)
+        worker_payload["_done_event"] = done_event
 
         worker = self.workers[self._worker_index % len(self.workers)]
         self._worker_index += 1
-        fut: pykka.Future[Dict[str, Any]] = worker.ask(payload, block=False)
+        fut: pykka.Future[Dict[str, Any]] = worker.ask(worker_payload, block=False)
 
         if key is not None:
-            self._inflight[key] = fut
+            self._inflight[key] = (fut, done_event)
 
             # Schedule cleanup when worker future completes via lightweight daemon waiter
             def _await_and_clear() -> None:
@@ -407,9 +419,10 @@ class DicomTranscodeActor(pykka.ThreadingActor):
                 except Exception:
                     pass
                 finally:
+                    done_event.set()
                     try:
                         if self.actor_ref.is_alive():
-                            self.actor_ref.tell({"type": "CLEAR_INFLIGHT", "key": key})
+                            self.actor_ref.tell({"type": "CLEAR_INFLIGHT", "key": key, "fut": fut})
                     except Exception:
                         pass
 
@@ -428,8 +441,11 @@ class DicomTranscodeActor(pykka.ThreadingActor):
 
         if msg_type == "CLEAR_INFLIGHT":
             key = message.get("key")
-            if key is not None:
-                self._inflight.pop(key, None)
+            fut = message.get("fut")
+            if key is not None and key in self._inflight:
+                existing_fut, _ = self._inflight[key]
+                if fut is None or existing_fut is fut:
+                    self._inflight.pop(key, None)
             return None
 
         if msg_type == "SUBMIT":

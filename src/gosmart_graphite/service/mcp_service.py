@@ -3,12 +3,17 @@ from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.datastructures import Headers, QueryParams
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
-from gosmart_graphite.core.auth_dependency import reset_active_group_id, set_active_group_id
+from gosmart_graphite.core.auth_dependency import (
+    reset_active_group_id,
+    resolve_accessible_group_ids,
+    set_active_group_id,
+)
 from gosmart_graphite.core.config import get_settings
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.core.security import decode_token
@@ -19,6 +24,11 @@ from gosmart_graphite.model.dicom_config import (
 )
 from gosmart_graphite.model.llm_config import LLMConfigCreateRequest
 from gosmart_graphite.model.system import SystemUpdateRequest
+from gosmart_graphite.service.dicom_dump_service import (
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_VALUE_LENGTH,
+    get_instance_dicom_dump_markdown,
+)
 from gosmart_graphite.service.dicom_service import dicom_service
 from gosmart_graphite.service.graph_service import graph_service
 from gosmart_graphite.service.llm_config_service import llm_config_service
@@ -165,15 +175,173 @@ async def ingest_dicom_file(file_path: str, use_actor: bool = True) -> Dict[str,
 
 
 @mcp.tool()
+async def dump_dicom_instance(
+    sop_instance_uid: str,
+    max_value_length: int = DEFAULT_MAX_VALUE_LENGTH,
+    include_private: bool = True,
+    include_file_meta: bool = True,
+    max_depth: Optional[int] = DEFAULT_MAX_DEPTH,
+) -> str:
+    """Dump a DICOM SOP Instance as a Markdown table of Tag, VR, Length, Data, and dictionary Description.
+
+    Nested sequences use '>' and '>>' prefixes in front of tags following the DICOM standard convention.
+    Binary VRs (e.g. Pixel Data) are summarized by byte length without raw bytes.
+    Use when the user asks "Give me a dump of SOP instance <uid>", "Show me a dump of instance <uid>",
+    or wants to inspect the DICOM tags/header of a specific SOP Instance UID.
+    """
+    user = get_current_mcp_user()
+    group_id = get_current_mcp_group()
+    accessible_group_ids: Optional[List[str]] = None
+    if user is not None:
+        group_context = {"id": group_id} if group_id else None
+        accessible_group_ids = await resolve_accessible_group_ids(user, group_context)
+
+    acted_by = get_current_mcp_acted_by(fallback="mcp_agent")
+    markdown = await get_instance_dicom_dump_markdown(
+        sop_instance_uid=sop_instance_uid,
+        accessible_group_ids=accessible_group_ids,
+        include_file_meta=include_file_meta,
+        include_private=include_private,
+        max_value_length=max_value_length,
+        max_depth=max_depth,
+        actor_id=acted_by,
+        actor=acted_by,
+    )
+    if markdown is None:
+        raise ToolError(f"DICOM instance '{sop_instance_uid}' not found or not accessible")
+
+    logger.info("mcp_dump_dicom_instance_executed", sop_instance_uid=sop_instance_uid)
+    return markdown
+
+
+async def _resolve_mcp_accessible_group_ids() -> Optional[List[str]]:
+    """Resolve accessible group IDs for the current authenticated MCP user, if any."""
+    user = get_current_mcp_user()
+    if user is None:
+        return None
+    group_id = get_current_mcp_group()
+    group_context = {"id": group_id} if group_id else None
+    return await resolve_accessible_group_ids(user, group_context)
+
+
+def _to_json_safe(value: Any) -> Any:
+    """Recursively convert Neo4j temporal types (e.g. DateTime) into JSON-serializable primitives."""
+    if isinstance(value, dict):
+        return {k: _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_json_safe(item) for item in value]
+    if hasattr(value, "iso_format") and callable(value.iso_format):
+        return value.iso_format()
+    if type(value).__module__.startswith("neo4j.time"):
+        return str(value)
+    return value
+
+
+@mcp.tool()
 async def list_patients(
     limit: int = 50,
     include_tests: bool = False,
     test_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Query list of patients and their study counts from Neo4j."""
-    patients = await graph_service.list_patients(limit=limit, include_tests=include_tests, test_id=test_id)
+    """List patients with demographics, group affiliations, audit metadata, and study counts from Neo4j.
+
+    Prefer this tool over execute_cypher for patient listing requests.
+    """
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    patients = await graph_service.list_patients(
+        limit=limit,
+        include_tests=include_tests,
+        test_id=test_id,
+        accessible_group_ids=accessible_group_ids,
+    )
     logger.info("mcp_patients_queried", count=len(patients), limit=limit, include_tests=include_tests)
-    return patients
+    return _to_json_safe(patients)
+
+
+@mcp.tool()
+async def list_studies(
+    patient_id: Optional[str] = None,
+    patient_name: Optional[str] = None,
+    study_uid: Optional[str] = None,
+    study_date: Optional[str] = None,
+    accession_number: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """List DICOM studies with patient demographics, modalities, series counts, and instance counts.
+
+    Prefer this tool over execute_cypher for study listing requests (e.g. 'Give me the latest 10 studies').
+    Results are ordered by study_date DESC, study_time DESC.
+    """
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    studies = await graph_service.search_studies_qido(
+        patient_id=patient_id,
+        patient_name=patient_name,
+        study_uid=study_uid,
+        study_date=study_date,
+        accession_number=accession_number,
+        include_tests=include_tests,
+        test_id=test_id,
+        accessible_group_ids=accessible_group_ids,
+        limit=limit,
+    )
+    logger.info("mcp_studies_queried", count=len(studies), limit=limit, include_tests=include_tests)
+    return {"studies": studies, "count": len(studies)}
+
+
+@mcp.tool()
+async def list_series(
+    study_uid: Optional[str] = None,
+    series_uid: Optional[str] = None,
+    modality: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """List DICOM series with modality, description, body part examined, and instance counts.
+
+    Prefer this tool over execute_cypher for series listing requests.
+    """
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    series = await graph_service.search_series_qido(
+        study_uid=study_uid,
+        series_uid=series_uid,
+        modality=modality,
+        include_tests=include_tests,
+        test_id=test_id,
+        accessible_group_ids=accessible_group_ids,
+        limit=limit,
+    )
+    logger.info("mcp_series_queried", count=len(series), limit=limit, include_tests=include_tests)
+    return {"series": series, "count": len(series)}
+
+
+@mcp.tool()
+async def list_instances(
+    study_uid: Optional[str] = None,
+    series_uid: Optional[str] = None,
+    sop_uid: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """List DICOM instances with SOP UIDs, class UID, instance number, and storage URI.
+
+    Prefer this tool over execute_cypher for instance listing requests.
+    """
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    instances = await graph_service.search_instances_qido(
+        study_uid=study_uid,
+        series_uid=series_uid,
+        sop_uid=sop_uid,
+        include_tests=include_tests,
+        test_id=test_id,
+        accessible_group_ids=accessible_group_ids,
+        limit=limit,
+    )
+    logger.info("mcp_instances_queried", count=len(instances), limit=limit, include_tests=include_tests)
+    return {"instances": instances, "count": len(instances)}
 
 
 @mcp.tool()
@@ -184,7 +352,7 @@ async def get_patient_graph(
     """Retrieve full DICOM graph hierarchy (Patient -> Studies -> Series -> Instances) for a patient."""
     graph_data = await graph_service.get_patient_graph(patient_id=patient_id, include_tests=include_tests)
     logger.info("mcp_patient_graph_queried", patient_id=patient_id, found=bool(graph_data), include_tests=include_tests)
-    return graph_data
+    return _to_json_safe(graph_data)
 
 
 @mcp.tool()
@@ -227,7 +395,7 @@ async def execute_cypher(query: str, parameters_json: Optional[str] = None) -> L
     params = json.loads(parameters_json) if parameters_json else {}
     records = await graph_service.execute_custom_query(query, params)
     logger.info("mcp_cypher_executed", query=query, record_count=len(records))
-    return records
+    return _to_json_safe(records)
 
 
 @mcp.tool()
@@ -664,6 +832,149 @@ async def store_scu(
     )
     logger.info("mcp_store_scu_executed", destination_aet=destination_aet, result=res)
     return res
+
+
+@mcp.tool()
+async def plan_storage_migration(
+    source_root_uri: str,
+    dest_root_uri: str,
+    group_id: Optional[str] = None,
+    study_instance_uid: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Dry-run plan for migrating media assets between local and cloud storage (Admin only)."""
+    from gosmart_graphite.service.storage_migration_service import storage_migration_service
+
+    check_mcp_admin_role()
+    resp = storage_migration_service.plan_migration_sync(
+        source_root_uri,
+        dest_root_uri,
+        group_id=group_id,
+        study_instance_uid=study_instance_uid,
+        include_tests=include_tests,
+        test_id=test_id,
+    )
+    return resp.model_dump(mode="json")
+
+
+@mcp.tool()
+async def start_storage_migration(
+    source_root_uri: str,
+    dest_root_uri: str,
+    verify_mode: str = "zero_egress",
+    delete_source: bool = False,
+    invalidate_representations: bool = True,
+    max_workers: Optional[int] = None,
+    group_id: Optional[str] = None,
+    study_instance_uid: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    acted_by: str = "mcp_agent",
+) -> Dict[str, Any]:
+    """Start an asynchronous local <-> cloud storage migration job (Admin only). Returns job_id."""
+    from gosmart_graphite.actor.storage_migration_actor import get_storage_migration_actor
+    from gosmart_graphite.model.storage_migration import VerifyMode
+    from gosmart_graphite.service.storage_migration_service import storage_migration_service
+
+    check_mcp_admin_role()
+    effective_acted_by = acted_by if acted_by != "mcp_agent" else get_current_mcp_acted_by(fallback="mcp_agent")
+    mode = VerifyMode(verify_mode.strip().lower())
+    canon_src, canon_dst, _ = storage_migration_service.validate_migration_pair(source_root_uri, dest_root_uri)
+    storage_migration_service.preflight_check_destination_sync(canon_dst)
+    job = storage_migration_service.create_job_sync(
+        canon_src,
+        canon_dst,
+        verify_mode=mode,
+        delete_source=delete_source,
+        invalidate_representations=invalidate_representations,
+        group_id=group_id,
+        study_instance_uid=study_instance_uid,
+        acted_by=effective_acted_by,
+        test_id=test_id,
+    )
+    actor = get_storage_migration_actor()
+    res = actor.ask(
+        {
+            "type": "START_JOB",
+            "job_id": job.id,
+            "max_workers": max_workers,
+            "acted_by": effective_acted_by,
+            "include_tests": include_tests,
+            "test_id": test_id,
+            "blocking": False,
+        },
+        timeout=10.0,
+    )
+    return {"success": True, "job_id": job.id, "job": res.get("job")}
+
+
+@mcp.tool()
+async def get_storage_migration_status(
+    job_id: str,
+    include_failures: bool = False,
+) -> Dict[str, Any]:
+    """Get status, counters, and optional failure details for a storage migration job (Admin only)."""
+    from gosmart_graphite.service.storage_migration_service import storage_migration_service
+
+    check_mcp_admin_role()
+    job = storage_migration_service.get_job_sync(job_id)
+    if not job:
+        raise ToolError(f"Migration job not found: {job_id}")
+    result: Dict[str, Any] = {"success": True, "job": job}
+    if include_failures:
+        result["failures"] = storage_migration_service.list_failures_sync(job_id)
+    return result
+
+
+@mcp.tool()
+async def control_storage_migration(
+    job_id: str,
+    action: str,
+    acted_by: str = "mcp_agent",
+) -> Dict[str, Any]:
+    """Control a storage migration job: pause, resume, cancel, or retry_failed (Admin only)."""
+    from gosmart_graphite.actor.storage_migration_actor import get_storage_migration_actor
+
+    check_mcp_admin_role()
+    effective_acted_by = acted_by if acted_by != "mcp_agent" else get_current_mcp_acted_by(fallback="mcp_agent")
+    action_map = {
+        "pause": "PAUSE_JOB",
+        "resume": "RESUME_JOB",
+        "cancel": "CANCEL_JOB",
+        "retry_failed": "RETRY_FAILED",
+    }
+    msg_type = action_map.get(action.strip().lower())
+    if not msg_type:
+        raise ToolError(f"Invalid action '{action}'. Must be one of: pause, resume, cancel, retry_failed")
+    actor = get_storage_migration_actor()
+    res = actor.ask(
+        {"type": msg_type, "job_id": job_id, "acted_by": effective_acted_by, "blocking": False},
+        timeout=10.0,
+    )
+    if not res.get("success"):
+        raise ToolError(res.get("error", f"Failed to execute {action} on job {job_id}"))
+    return res
+
+
+@mcp.tool()
+async def reconcile_storage_migration(
+    source_root_uri: str,
+    dest_root_uri: str,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Reconcile Neo4j :Instance records against source and destination storage (Admin only)."""
+    from gosmart_graphite.service.storage_migration_service import storage_migration_service
+
+    check_mcp_admin_role()
+    resp = storage_migration_service.reconcile_sync(
+        source_root_uri,
+        dest_root_uri,
+        include_tests=include_tests,
+        test_id=test_id,
+    )
+    return resp.model_dump(mode="json")
 
 
 # -----------------------------------------------------------------------------

@@ -1196,6 +1196,10 @@ class PyNetDicomService:
     @staticmethod
     def _classify_instance_record(inst: Dict[str, Any]) -> tuple[str, Optional[str]]:
         """Determine (ImageCategory, native_transfer_syntax_uid) for a retrieved graph instance record."""
+        cached = inst.get("_cached_classification")
+        if isinstance(cached, tuple) and len(cached) == 2:
+            return cached
+
         sop_class = str(inst.get("sop_class_uid") or "")
         ts_uid = inst.get("transfer_syntax_uid")
         pi = inst.get("photometric_interpretation")
@@ -1217,14 +1221,21 @@ class PyNetDicomService:
                     if not ts_uid:
                         fm_ts = getattr(getattr(hdr, "file_meta", None), "TransferSyntaxUID", None)
                         ts_uid = str(fm_ts) if fm_ts else None
+                        if ts_uid:
+                            inst["transfer_syntax_uid"] = ts_uid
                     if not pi:
                         pi = str(getattr(hdr, "PhotometricInterpretation", "") or "").strip() or None
+                        if pi:
+                            inst["photometric_interpretation"] = pi
                     if samples is None and hasattr(hdr, "SamplesPerPixel"):
                         samples = int(hdr.SamplesPerPixel)
+                        inst["samples_per_pixel"] = samples
                     if bits is None and hasattr(hdr, "BitsAllocated"):
                         bits = int(hdr.BitsAllocated)
+                        inst["bits_allocated"] = bits
                     if not modality and hasattr(hdr, "Modality"):
                         modality = str(hdr.Modality)
+                        inst["modality"] = modality
                     has_pixels = bool(pi or samples is not None or getattr(hdr, "Rows", None))
                     category = classify_image_category(
                         modality=modality,
@@ -1234,7 +1245,9 @@ class PyNetDicomService:
                         bits_allocated=bits,
                         has_pixels=has_pixels,
                     )
-                    return category, ts_uid
+                    result = (category, ts_uid)
+                    inst["_cached_classification"] = result
+                    return result
                 except Exception as why:
                     logger.warning("instance_header_inspect_failed", storage_uri=storage_uri, error=str(why))
 
@@ -1247,7 +1260,9 @@ class PyNetDicomService:
             bits_allocated=bits,
             has_pixels=has_pixels,
         )
-        return category, ts_uid
+        result = (category, ts_uid)
+        inst["_cached_classification"] = result
+        return result
 
     @staticmethod
     def build_outbound_move_contexts(matching_instances: List[Dict[str, Any]]) -> List[PresentationContext]:

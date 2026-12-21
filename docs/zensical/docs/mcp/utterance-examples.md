@@ -15,9 +15,13 @@ resolves them to [MCP tools](tools.md).
 | "Is the server healthy?" | `health_check` |
 | "Generate a mock CT study for patient PT-DEMO-001." | `generate_mock_dicom` |
 | "Ingest the DICOM file at /data/head.dcm." | `ingest_dicom_file` |
+| "Show me a dump of SOP instance 2.25.123..." | `dump_dicom_instance` |
 | "Ping the PACS at 192.168.1.50:104." | `echo_scu` |
 | "Send this study to the PACS." | `store_scu` |
 | "List the first 10 patients." | `list_patients` |
+| "Give me the latest 10 studies." | `list_studies` |
+| "List 10 series." | `list_series` |
+| "List instances for study 1.2.3..." | `list_instances` |
 | "Show me everything about patient PT-001." | `get_patient_graph` |
 | "Undo that relationship deletion." | `restore_relationship` |
 | "Run this Cypher query: ...". | `execute_cypher` |
@@ -46,6 +50,17 @@ resolves them to [MCP tools](tools.md).
 ```
 
 ```text
+"Give me a dump of SOP instance 2.25.10986282349447326157620829373816019196."
+→ dump_dicom_instance(sop_instance_uid="2.25.10986282349447326157620829373816019196")
+```
+
+```text
+"Show me a dump of instance 2.25.10986282349447326157620829373816019196 without private tags."
+→ dump_dicom_instance(sop_instance_uid="2.25.10986282349447326157620829373816019196",
+                      include_private=False)
+```
+
+```text
 "Can we reach the remote PACS? It listens on 192.168.1.50 port 104 as REMOTE_PACS."
 → echo_scu(host="192.168.1.50", port=104, called_aet="REMOTE_PACS")
 ```
@@ -63,6 +78,21 @@ resolves them to [MCP tools](tools.md).
 ```text
 "List the first 10 patients with their study counts."
 → list_patients(limit=10)
+```
+
+```text
+"Give me the latest 10 studies."
+→ list_studies(limit=10)
+```
+
+```text
+"List all MR series for study 1.2.840.99999999.34264206.1037082020670."
+→ list_series(study_uid="1.2.840.99999999.34264206.1037082020670", modality="MR")
+```
+
+```text
+"List instances for series 1.2.840.99999999.34264206.1037082020671."
+→ list_instances(series_uid="1.2.840.99999999.34264206.1037082020671")
 ```
 
 ```text

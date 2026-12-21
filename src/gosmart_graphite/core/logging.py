@@ -126,6 +126,10 @@ def setup_logging(settings: Optional[Settings] = None) -> None:
     neo4j_notif_logger.setLevel(logging.WARNING)
     neo4j_notif_logger.addFilter(Neo4jAlreadyExistsLogFilter())
 
+    # Quiet non-actionable INFO logs from imaging/storage libraries
+    for noisy_logger_name in ("openjpeg.encode", "gcsfs"):
+        logging.getLogger(noisy_logger_name).setLevel(logging.WARNING)
+
 
 def get_logger(name: Optional[str] = None) -> BoundLogger:
     """Return a configured structlog BoundLogger instance."""

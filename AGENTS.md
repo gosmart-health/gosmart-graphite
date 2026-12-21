@@ -21,6 +21,8 @@ If usage changes—including command-line options, environment variables, config
 
   Ensure all issues are resolved and all checks pass prior to committing or concluding changes.
 
+  > **macOS sandbox note:** Inside restricted macOS sandboxes, `uv` may panic in `system-configuration` (`SCDynamicStoreCreate` returning `NULL`). When that happens, invoke `.venv/bin/ruff` and `.venv/bin/pytest` directly instead of `uv run`. Keep `uv run` as the canonical command for developer terminals, CI, and dependency management.
+
 ## 3. Implementations
 
 - Always write an Implementation Plan (ImplementationPlan.md) usable for copying in GitHub Issues before implementing and wait for approval.

@@ -654,14 +654,28 @@ class GraphService:
         self,
         sop_uid: str,
         transform_key: str,
+        *,
+        include_wado_fields: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Look up a single active cached :HAS_REPRESENTATION edge by sop_instance_uid and transform_key."""
-        query = """
-        MATCH (se:Series)-[rep:HAS_REPRESENTATION {transform_key: $transform_key}]->(
-            i:Instance {sop_instance_uid: $sop_uid}
+        wado_projection = (
+            """,
+               rep.wado_frame AS wado_frame,
+               rep.wado_quality AS wado_quality,
+               rep.wado_rows AS wado_rows,
+               rep.wado_columns AS wado_columns,
+               rep.wado_window_center AS wado_window_center,
+               rep.wado_window_width AS wado_window_width,
+               rep.wado_window_shape AS wado_window_shape"""
+            if include_wado_fields
+            else ""
+        )
+        query = f"""
+        MATCH (se:Series)-[rep:HAS_REPRESENTATION {{transform_key: $transform_key}}]->(
+            i:Instance {{sop_instance_uid: $sop_uid}}
         )
         WHERE (rep.Action IS NULL OR rep.Action <> 'DELETE')
-          AND (rep.ExpiresAt IS NULL OR rep.ExpiresAt > datetime({timezone: 'UTC'}))
+          AND (rep.ExpiresAt IS NULL OR rep.ExpiresAt > datetime({{timezone: 'UTC'}}))
           AND (i.Action IS NULL OR i.Action <> 'DELETE')
         RETURN rep.id AS id,
                se.id AS series_node_id,
@@ -672,14 +686,7 @@ class GraphService:
                rep.transfer_syntax_name AS transfer_syntax_name,
                rep.media_type AS media_type,
                rep.storage_uri AS storage_uri,
-               rep.file_size_bytes AS file_size_bytes,
-               rep.wado_frame AS wado_frame,
-               rep.wado_quality AS wado_quality,
-               rep.wado_rows AS wado_rows,
-               rep.wado_columns AS wado_columns,
-               rep.wado_window_center AS wado_window_center,
-               rep.wado_window_width AS wado_window_width,
-               rep.wado_window_shape AS wado_window_shape
+               rep.file_size_bytes AS file_size_bytes{wado_projection}
         LIMIT 1
         """
         try:
@@ -1049,8 +1056,9 @@ class GraphService:
         limit: int = 50,
         include_tests: bool = False,
         test_id: Optional[str] = None,
+        accessible_group_ids: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
-        """List patients with study counts, omitting deleted and expired nodes, and filtering test data."""
+        """List patients with study counts and group affiliations, omitting deleted/expired and test nodes."""
         query = """
         MATCH (p:Patient)
         WHERE ($include_tests = true OR p.test_id IS NULL OR p.test_id = '')
@@ -1060,24 +1068,34 @@ class GraphService:
         OPTIONAL MATCH (p)-[:HAS_STUDY]->(s:Study)
         WHERE (s.Action IS NULL OR s.Action <> 'DELETE')
           AND (s.ExpiresAt IS NULL OR s.ExpiresAt > datetime({timezone: 'UTC'}))
+        OPTIONAL MATCH (p)-[:BELONGS_TO]->(g:Group)
+        WHERE (g.Action IS NULL OR g.Action <> 'DELETE')
+        WITH p, s, g
+        WHERE ($accessible_group_ids IS NULL OR g.id IN $accessible_group_ids)
         RETURN p.id AS id,
                p.patient_id AS patient_id,
                p.patient_name AS patient_name,
                p.patient_birth_date AS patient_birth_date,
                p.patient_sex AS patient_sex,
+               collect(distinct g.name) AS groups,
                p.test_id AS test_id,
                p.Action AS Action,
                p.ActedAt AS ActedAt,
                p.ActedBy AS ActedBy,
                p.CreatedAt AS CreatedAt,
                p.ExpiresAt AS ExpiresAt,
-               count(s) AS study_count
+               count(distinct s) AS study_count
         ORDER BY p.patient_id
         LIMIT $limit
         """
         return await self.client.execute_query(
             query,
-            {"limit": limit, "include_tests": include_tests, "test_id": test_id},
+            {
+                "limit": limit,
+                "include_tests": include_tests,
+                "test_id": test_id,
+                "accessible_group_ids": accessible_group_ids,
+            },
         )
 
     async def restore_node(

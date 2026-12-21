@@ -11,6 +11,7 @@ to hold the **PLATFORM_ADMIN** role (marked :material-shield-lock: **admin**).
 | `health_check` | Check system health (Neo4j, Pykka actor, storage URI). | — |
 | `generate_mock_dicom` | Generate a realistic mock DICOM file, store it locally, and index it into Neo4j. | `patient_id`, `patient_name`, `modality`, `study_description` |
 | `ingest_dicom_file` | Parse and ingest a local DICOM file into the graph and storage root. | `file_path`, `use_actor` |
+| `dump_dicom_instance` | Dump a single DICOM SOP Instance as a Markdown table (`Tag`, `VR`, `Length`, `Data`, `Description`) with `>` / `>>` sequence nesting. | `sop_instance_uid`, `max_value_length`, `include_private`, `include_file_meta`, `max_depth` |
 | `echo_scu` | Test network connectivity to a DICOM SCP using C-ECHO. | `host`, `port`, `calling_aet`, `called_aet` |
 | `store_scu` | Send DICOM instance(s) or query-matched instances to a remote AE via the Store SCU actor. | `destination_aet`, optional `study/series/sop` UIDs or `patient_id` to auto-match, `host`, `port`, `calling_aet`, `timeout` |
 
@@ -19,6 +20,9 @@ to hold the **PLATFORM_ADMIN** role (marked :material-shield-lock: **admin**).
 | Tool | Purpose | Key parameters |
 |:-----|:--------|:---------------|
 | `list_patients` | List patients and their study counts. | `limit`, `include_tests`, `test_id` |
+| `list_studies` | List DICOM studies with patient demographics, modalities, series counts, and instance counts (ordered by `study_date DESC, study_time DESC`). Returns `{"studies": [...], "count": N}`. | `patient_id`, `patient_name`, `study_uid`, `study_date`, `accession_number`, `include_tests`, `test_id`, `limit` |
+| `list_series` | List DICOM series with modality, description, body part examined, and instance counts. Returns `{"series": [...], "count": N}`. | `study_uid`, `series_uid`, `modality`, `include_tests`, `test_id`, `limit` |
+| `list_instances` | List DICOM instances with SOP UIDs, class UID, instance number, and storage URI. Returns `{"instances": [...], "count": N}`. | `study_uid`, `series_uid`, `sop_uid`, `include_tests`, `test_id`, `limit` |
 | `get_patient_graph` | Retrieve the full hierarchy `Patient → Studies → Series → Instances` for a patient. | `patient_id`, `include_tests` |
 | `soft_delete_relationship` | Atomically soft-delete a relationship (clones properties to `NOT_<rel_type>`). | `start_node_id`, `end_node_id`, `rel_type` |
 | `restore_relationship` | Atomically restore a soft-deleted relationship back to `<rel_type>`. | `start_node_id`, `end_node_id`, `rel_type` |

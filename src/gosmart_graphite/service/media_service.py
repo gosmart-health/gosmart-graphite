@@ -1,16 +1,21 @@
 import asyncio
+import base64
 import concurrent.futures
+import hashlib
 import io
 import os
+import random
 import re
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Coroutine, Dict, List, Optional, TypeVar, Union
+from typing import Any, BinaryIO, Callable, Coroutine, Dict, List, Optional, TypeVar, Union
 from urllib.parse import urlparse
 
 import fsspec
 import pydicom
 from fsspec import AbstractFileSystem
+from pydantic import SecretStr
 from pydicom.dataset import Dataset
 
 from gosmart_graphite.core.config import Settings, get_settings
@@ -217,12 +222,45 @@ class MediaService:
             fsspec_path=str(p),
         )
 
+    def canonicalize_uri(self, uri: str, base_dir: Optional[Path] = None) -> str:
+        """Canonicalize a storage URI, resolving legacy relative file:// URIs against server CWD.
+
+        Examples:
+        - 'file://tmp/graphite/MOCK/a.dcm' -> 'file://<cwd>/tmp/graphite/MOCK/a.dcm'
+        - 'file:///abs/path/a.dcm'         -> 'file:///abs/path/a.dcm'
+        - 'gs://bucket/prefix/a.dcm'       -> 'gs://bucket/prefix/a.dcm'
+        """
+        parsed = self.parse_uri(uri)
+        if parsed.scheme == StorageScheme.FILE:
+            p = Path(parsed.fsspec_path)
+            if not p.is_absolute():
+                root = base_dir if base_dir is not None else Path.cwd()
+                p = (root / p).resolve()
+            else:
+                p = p.resolve()
+            return f"file://{p.as_posix()}"
+        return parsed.normalized_uri
+
     # -------------------------------------------------------------------------
     # Cloud Credentials Resolution
     # -------------------------------------------------------------------------
 
+    def _get_setting_or_env(self, attr_name: str, *env_names: str) -> Optional[str]:
+        """Resolve a credential/option from env vars first, then Pydantic Settings (.env / GOSMART_GS_*)."""
+        for name in env_names:
+            val = os.getenv(name)
+            if val:
+                return val
+        val = getattr(self.settings, attr_name, None)
+        if isinstance(val, SecretStr):
+            secret = val.get_secret_value()
+            return secret if secret else None
+        if isinstance(val, str) and val:
+            return val
+        return None
+
     def get_cloud_storage_options(self, scheme: StorageScheme, **explicit_options: Any) -> Dict[str, Any]:
-        """Resolve cloud credentials from commonly utilized environment variables for GCP, AWS, and Azure."""
+        """Resolve cloud credentials from environment variables and Pydantic Settings (.env / GOSMART_GS_*)."""
         options: Dict[str, Any] = dict(
             self.default_storage_options.get(scheme.value, {})
             or (
@@ -234,30 +272,67 @@ class MediaService:
         options.update(explicit_options)
 
         if scheme == StorageScheme.GCS:
-            # GCP Credentials
-            # 1. Service account file
-            gcp_cred_file = os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+            # GCP Credentials (leave 'token' unset when missing so ADC / Workload Identity works)
+            gcp_cred_file = self._get_setting_or_env(
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+                "GOSMART_GS_GOOGLE_APPLICATION_CREDENTIALS",
+            )
             if gcp_cred_file and "token" not in options:
                 options["token"] = gcp_cred_file
 
-            # 2. GCP Project ID
-            project = os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT")
+            project = self._get_setting_or_env(
+                "GOOGLE_CLOUD_PROJECT",
+                "GOOGLE_CLOUD_PROJECT",
+                "GCP_PROJECT",
+                "GOSMART_GS_GOOGLE_CLOUD_PROJECT",
+            )
             if project and "project" not in options:
                 options["project"] = project
 
-            # 3. Custom endpoint (for local emulators or testing)
-            gcs_endpoint = os.getenv("GCS_ENDPOINT_URL") or os.getenv("STORAGE_EMULATOR_HOST")
+            gcs_endpoint = self._get_setting_or_env(
+                "GCS_ENDPOINT_URL",
+                "GCS_ENDPOINT_URL",
+                "STORAGE_EMULATOR_HOST",
+                "GOSMART_GS_GCS_ENDPOINT_URL",
+            )
             if gcs_endpoint and "endpoint_url" not in options:
                 options["endpoint_url"] = gcs_endpoint
 
         elif scheme == StorageScheme.S3:
             # AWS Credentials
-            aws_key = os.getenv("AWS_ACCESS_KEY_ID")
-            aws_secret = os.getenv("AWS_SECRET_ACCESS_KEY")
-            aws_token = os.getenv("AWS_SESSION_TOKEN")
-            aws_region = os.getenv("AWS_DEFAULT_REGION") or os.getenv("AWS_REGION")
-            aws_endpoint = os.getenv("AWS_ENDPOINT_URL") or os.getenv("AWS_S3_ENDPOINT_URL")
-            aws_profile = os.getenv("AWS_PROFILE")
+            aws_key = self._get_setting_or_env(
+                "AWS_ACCESS_KEY_ID",
+                "AWS_ACCESS_KEY_ID",
+                "GOSMART_GS_AWS_ACCESS_KEY_ID",
+            )
+            aws_secret = self._get_setting_or_env(
+                "AWS_SECRET_ACCESS_KEY",
+                "AWS_SECRET_ACCESS_KEY",
+                "GOSMART_GS_AWS_SECRET_ACCESS_KEY",
+            )
+            aws_token = self._get_setting_or_env(
+                "AWS_SESSION_TOKEN",
+                "AWS_SESSION_TOKEN",
+                "GOSMART_GS_AWS_SESSION_TOKEN",
+            )
+            aws_region = self._get_setting_or_env(
+                "AWS_DEFAULT_REGION",
+                "AWS_DEFAULT_REGION",
+                "AWS_REGION",
+                "GOSMART_GS_AWS_DEFAULT_REGION",
+            )
+            aws_endpoint = self._get_setting_or_env(
+                "AWS_ENDPOINT_URL",
+                "AWS_ENDPOINT_URL",
+                "AWS_S3_ENDPOINT_URL",
+                "GOSMART_GS_AWS_ENDPOINT_URL",
+            )
+            aws_profile = self._get_setting_or_env(
+                "AWS_PROFILE",
+                "AWS_PROFILE",
+                "GOSMART_GS_AWS_PROFILE",
+            )
 
             if aws_key and "key" not in options:
                 options["key"] = aws_key
@@ -268,19 +343,50 @@ class MediaService:
             if aws_profile and "profile" not in options:
                 options["profile"] = aws_profile
 
-            client_kwargs = options.setdefault("client_kwargs", {})
+            client_kwargs = dict(options.get("client_kwargs") or {})
             if aws_region and "region_name" not in client_kwargs:
                 client_kwargs["region_name"] = aws_region
-            if aws_endpoint and "endpoint_url" not in options:
-                options["endpoint_url"] = aws_endpoint
+            if aws_endpoint:
+                # Strip trailing slashes so SigV4 canonical paths match S3-compatible endpoints (e.g. Cloudflare R2)
+                clean_endpoint = aws_endpoint.rstrip("/")
+                if "endpoint_url" not in options:
+                    options["endpoint_url"] = clean_endpoint
+                if "endpoint_url" not in client_kwargs:
+                    client_kwargs["endpoint_url"] = clean_endpoint
+                # botocore >= 1.36 defaults to sending CRC32 checksum headers ("when_supported"),
+                # which causes SignatureDoesNotMatch on Cloudflare R2 and some S3-compatible stores.
+                config_kwargs = dict(options.get("config_kwargs") or {})
+                config_kwargs.setdefault("signature_version", "s3v4")
+                config_kwargs.setdefault("request_checksum_calculation", "when_required")
+                config_kwargs.setdefault("response_checksum_validation", "when_required")
+                s3_cfg = dict(config_kwargs.get("s3") or {})
+                s3_cfg.setdefault("addressing_style", "path")
+                config_kwargs["s3"] = s3_cfg
+                options["config_kwargs"] = config_kwargs
+            if client_kwargs:
+                options["client_kwargs"] = client_kwargs
 
         elif scheme in (StorageScheme.AZ, StorageScheme.AZURE):
-            # Azure Credentials
-
-            conn_str = os.getenv("AZURE_STORAGE_CONNECTION_STRING")
-            account_name = os.getenv("AZURE_STORAGE_ACCOUNT_NAME")
-            account_key = os.getenv("AZURE_STORAGE_ACCOUNT_KEY")
-            sas_token = os.getenv("AZURE_STORAGE_SAS_TOKEN")
+            conn_str = self._get_setting_or_env(
+                "AZURE_STORAGE_CONNECTION_STRING",
+                "AZURE_STORAGE_CONNECTION_STRING",
+                "GOSMART_GS_AZURE_STORAGE_CONNECTION_STRING",
+            )
+            account_name = self._get_setting_or_env(
+                "AZURE_STORAGE_ACCOUNT_NAME",
+                "AZURE_STORAGE_ACCOUNT_NAME",
+                "GOSMART_GS_AZURE_STORAGE_ACCOUNT_NAME",
+            )
+            account_key = self._get_setting_or_env(
+                "AZURE_STORAGE_ACCOUNT_KEY",
+                "AZURE_STORAGE_ACCOUNT_KEY",
+                "GOSMART_GS_AZURE_STORAGE_ACCOUNT_KEY",
+            )
+            sas_token = self._get_setting_or_env(
+                "AZURE_STORAGE_SAS_TOKEN",
+                "AZURE_STORAGE_SAS_TOKEN",
+                "GOSMART_GS_AZURE_STORAGE_SAS_TOKEN",
+            )
             tenant_id = os.getenv("AZURE_TENANT_ID")
             client_id = os.getenv("AZURE_CLIENT_ID")
             client_secret = os.getenv("AZURE_CLIENT_SECRET")
@@ -388,9 +494,17 @@ class MediaService:
             if parsed.scheme in (StorageScheme.FILE, StorageScheme.UNC):
                 parent = Path(parsed.fsspec_path).parent
                 parent.mkdir(parents=True, exist_ok=True)
-
-            with fs.open(parsed.fsspec_path, "wb") as f:
-                f.write(payload)
+                with fs.open(parsed.fsspec_path, "wb") as f:
+                    f.write(payload)
+            elif parsed.scheme == StorageScheme.GCS and content_type:
+                with fs.open(parsed.fsspec_path, "wb", content_type=content_type) as f:
+                    f.write(payload)
+            elif parsed.scheme == StorageScheme.S3 and content_type:
+                with fs.open(parsed.fsspec_path, "wb", s3_additional_kwargs={"ContentType": content_type}) as f:
+                    f.write(payload)
+            else:
+                with fs.open(parsed.fsspec_path, "wb") as f:
+                    f.write(payload)
 
         logger.debug("media_write_started", uri=parsed.normalized_uri, size_bytes=len(payload))
         await asyncio.to_thread(_do_write)
@@ -560,6 +674,261 @@ class MediaService:
         await self.delete(src_uri, **storage_options)
         logger.info("media_move_completed", src=src_uri, dst=copied_uri)
         return copied_uri
+
+    @staticmethod
+    def _is_transient_error(exc: Exception) -> bool:
+        """Heuristically classify transient network/storage errors eligible for retry."""
+        if isinstance(exc, (FileNotFoundError, PermissionError, ValueError, TypeError)):
+            return False
+        if isinstance(exc, (ConnectionError, TimeoutError, BrokenPipeError)):
+            return True
+        msg = str(exc).lower()
+        transient_tokens = (
+            "timeout",
+            "timed out",
+            "temporarily unavailable",
+            "connection reset",
+            "connection aborted",
+            "broken pipe",
+            "500",
+            "502",
+            "503",
+            "504",
+            "429",
+            "throttl",
+            "slow down",
+            "try again",
+            "internal error",
+            "service unavailable",
+        )
+        return any(tok in msg for tok in transient_tokens)
+
+    @staticmethod
+    def _verify_backend_upload_hash(
+        dst_scheme: StorageScheme,
+        dst_info: Dict[str, Any],
+        expected_md5_bytes: bytes,
+    ) -> Optional[str]:
+        """Compare zero-egress backend hash metadata against computed MD5 when unambiguously available."""
+        # GCS non-composite objects expose base64-encoded md5Hash
+        if dst_scheme == StorageScheme.GCS:
+            gcs_md5 = dst_info.get("md5Hash")
+            if gcs_md5:
+                expected_b64 = base64.b64encode(expected_md5_bytes).decode("ascii")
+                if str(gcs_md5) != expected_b64:
+                    raise ValueError(f"GCS md5Hash mismatch: expected {expected_b64}, got {gcs_md5}")
+                return f"md5:{expected_b64}"
+            return None
+
+        # S3 single-part ETags (no '-' suffix) are hex-encoded MD5
+        if dst_scheme == StorageScheme.S3:
+            etag = str(dst_info.get("ETag") or dst_info.get("etag") or "").strip('"')
+            if etag and "-" not in etag and len(etag) == 32:
+                expected_hex = expected_md5_bytes.hex()
+                if etag.lower() != expected_hex.lower():
+                    raise ValueError(f"S3 ETag MD5 mismatch: expected {expected_hex}, got {etag}")
+                return f"etag_md5:{etag.lower()}"
+            return None
+
+        return None
+
+    async def stream_copy_and_verify(
+        self,
+        src_uri: str,
+        dst_uri: str,
+        chunk_bytes: Optional[int] = None,
+        verify_mode: str = "zero_egress",
+        max_retries: Optional[int] = None,
+        retry_backoff_sec: Optional[float] = None,
+        content_type: Optional[str] = None,
+        bandwidth_limiter: Optional[Callable[[int], None]] = None,
+        **storage_options: Any,
+    ) -> Dict[str, Any]:
+        """Byte-exact streaming copy with inline SHA-256, atomic local rename, and verification.
+
+        Never deletes the source object and never parses DICOM contents so corrupted
+        or non-DICOM media assets are preserved intact.
+        """
+        effective_chunk = int(chunk_bytes or getattr(self.settings, "STORAGE_MIGRATION_CHUNK_BYTES", 8 * 1024 * 1024))
+        effective_retries = int(self.settings.STORAGE_MIGRATION_MAX_RETRIES if max_retries is None else max_retries)
+        effective_backoff = float(
+            self.settings.STORAGE_MIGRATION_RETRY_BACKOFF_SEC if retry_backoff_sec is None else retry_backoff_sec
+        )
+        normalized_verify = (verify_mode or "zero_egress").strip().lower()
+        if normalized_verify not in ("zero_egress", "sha256_readback"):
+            raise ValueError(f"Unsupported verify_mode: {verify_mode}")
+
+        canon_src = self.canonicalize_uri(src_uri)
+        canon_dst = self.canonicalize_uri(dst_uri)
+        parsed_src = self.parse_uri(canon_src)
+        parsed_dst = self.parse_uri(canon_dst)
+
+        fs_src = self.get_filesystem(parsed_src, **storage_options)
+        fs_dst = self.get_filesystem(parsed_dst, **storage_options)
+
+        def _do_attempt() -> Dict[str, Any]:
+            if not fs_src.exists(parsed_src.fsspec_path):
+                raise FileNotFoundError(f"Source object not found: {canon_src}")
+
+            src_info = fs_src.info(parsed_src.fsspec_path)
+            expected_size = int(src_info.get("size", 0))
+
+            sha256_hasher = hashlib.sha256()
+            md5_hasher = hashlib.md5()
+            bytes_copied = 0
+            local_tmp_path: Optional[Path] = None
+
+            try:
+                if parsed_dst.scheme in (StorageScheme.FILE, StorageScheme.UNC):
+                    dst_path = Path(parsed_dst.fsspec_path)
+                    dst_path.parent.mkdir(parents=True, exist_ok=True)
+                    local_tmp_path = dst_path.with_name(f".{dst_path.name}.{os.getpid()}.part")
+                    fd = os.open(str(local_tmp_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with fs_src.open(parsed_src.fsspec_path, "rb") as src_f, os.fdopen(fd, "wb") as dst_f:
+                        while chunk := src_f.read(effective_chunk):
+                            sha256_hasher.update(chunk)
+                            md5_hasher.update(chunk)
+                            dst_f.write(chunk)
+                            bytes_copied += len(chunk)
+                            if bandwidth_limiter is not None:
+                                bandwidth_limiter(len(chunk))
+                    if bytes_copied != expected_size:
+                        raise ValueError(
+                            f"Copied byte count mismatch for {canon_src}: expected {expected_size}, got {bytes_copied}"
+                        )
+                    os.replace(str(local_tmp_path), str(dst_path))
+                    local_tmp_path = None
+                else:
+                    open_kwargs: Dict[str, Any] = {}
+                    if content_type:
+                        if parsed_dst.scheme == StorageScheme.GCS:
+                            open_kwargs["content_type"] = content_type
+                        elif parsed_dst.scheme == StorageScheme.S3:
+                            open_kwargs["s3_additional_kwargs"] = {"ContentType": content_type}
+                    with (
+                        fs_src.open(parsed_src.fsspec_path, "rb") as src_f,
+                        fs_dst.open(parsed_dst.fsspec_path, "wb", **open_kwargs) as dst_f,
+                    ):
+                        while chunk := src_f.read(effective_chunk):
+                            sha256_hasher.update(chunk)
+                            md5_hasher.update(chunk)
+                            dst_f.write(chunk)
+                            bytes_copied += len(chunk)
+                            if bandwidth_limiter is not None:
+                                bandwidth_limiter(len(chunk))
+
+                src_sha256 = sha256_hasher.hexdigest()
+                src_md5_bytes = md5_hasher.digest()
+
+                if bytes_copied != expected_size:
+                    raise ValueError(
+                        f"Copied byte count mismatch for {canon_src}: expected {expected_size}, got {bytes_copied}"
+                    )
+
+                # Zero-egress destination verification
+                if not fs_dst.exists(parsed_dst.fsspec_path):
+                    raise IOError(f"Destination object missing after write: {canon_dst}")
+                dst_info = fs_dst.info(parsed_dst.fsspec_path)
+                dst_size = int(dst_info.get("size", 0))
+                if dst_size != bytes_copied:
+                    raise ValueError(
+                        f"Destination size mismatch for {canon_dst}: expected {bytes_copied}, got {dst_size}"
+                    )
+
+                backend_checksum = self._verify_backend_upload_hash(parsed_dst.scheme, dst_info, src_md5_bytes)
+
+                # Optional full read-back SHA-256 verification
+                if normalized_verify == "sha256_readback":
+                    rb_hasher = hashlib.sha256()
+                    with fs_dst.open(parsed_dst.fsspec_path, "rb") as rb_f:
+                        while chunk := rb_f.read(effective_chunk):
+                            rb_hasher.update(chunk)
+                    dst_sha256 = rb_hasher.hexdigest()
+                    if dst_sha256 != src_sha256:
+                        raise ValueError(
+                            f"Destination SHA-256 readback mismatch for {canon_dst}: "
+                            f"expected {src_sha256}, got {dst_sha256}"
+                        )
+                    backend_checksum = f"sha256_readback:{dst_sha256}"
+
+                return {
+                    "source_uri": canon_src,
+                    "dest_uri": canon_dst,
+                    "bytes_copied": bytes_copied,
+                    "sha256": src_sha256,
+                    "md5": src_md5_bytes.hex(),
+                    "verify_mode": normalized_verify,
+                    "backend_checksum": backend_checksum,
+                    "verified": True,
+                }
+            except Exception:
+                # Remove corrupt/partial destination artifact; never touch source
+                if local_tmp_path is not None and local_tmp_path.exists():
+                    try:
+                        local_tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                elif parsed_dst.scheme not in (StorageScheme.FILE, StorageScheme.UNC):
+                    try:
+                        if fs_dst.exists(parsed_dst.fsspec_path):
+                            fs_dst.rm(parsed_dst.fsspec_path)
+                    except Exception:
+                        pass
+                raise
+
+        start_ts = time.perf_counter()
+        last_err: Optional[Exception] = None
+        for attempt in range(1, effective_retries + 2):
+            try:
+                result = await asyncio.to_thread(_do_attempt)
+                result["duration_ms"] = int((time.perf_counter() - start_ts) * 1000)
+                result["attempts"] = attempt
+                return result
+            except Exception as exc:
+                last_err = exc
+                if attempt <= effective_retries and self._is_transient_error(exc):
+                    delay = effective_backoff * (2 ** (attempt - 1)) * (0.8 + random.random() * 0.4)
+                    logger.warning(
+                        "stream_copy_retrying",
+                        src=canon_src,
+                        dst=canon_dst,
+                        attempt=attempt,
+                        delay_sec=round(delay, 2),
+                        error=str(exc),
+                    )
+                    await asyncio.sleep(delay)
+                    continue
+                raise
+
+        assert last_err is not None
+        raise last_err
+
+    def stream_copy_and_verify_sync(
+        self,
+        src_uri: str,
+        dst_uri: str,
+        chunk_bytes: Optional[int] = None,
+        verify_mode: str = "zero_egress",
+        max_retries: Optional[int] = None,
+        retry_backoff_sec: Optional[float] = None,
+        content_type: Optional[str] = None,
+        bandwidth_limiter: Optional[Callable[[int], None]] = None,
+        **storage_options: Any,
+    ) -> Dict[str, Any]:
+        """Synchronously execute byte-exact streaming copy with verification."""
+        return self.run_sync(
+            self.stream_copy_and_verify(
+                src_uri=src_uri,
+                dst_uri=dst_uri,
+                chunk_bytes=chunk_bytes,
+                verify_mode=verify_mode,
+                max_retries=max_retries,
+                retry_backoff_sec=retry_backoff_sec,
+                content_type=content_type,
+                bandwidth_limiter=bandwidth_limiter,
+                **storage_options,
+            )
+        )
 
     # -------------------------------------------------------------------------
     # DICOM High-Level Helpers

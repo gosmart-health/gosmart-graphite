@@ -73,6 +73,7 @@ class AuditAction(str, Enum):
     DICOM_C_MOVE_REQUESTED = "DICOM C-MOVE Requested"
     DICOM_C_GET_EXECUTED = "DICOM C-GET Executed"
     DICOM_INSTANCE_TRANSCODED = "DICOM Instance Transcoded"
+    DICOM_INSTANCE_DUMPED = "DICOM Instance Dumped"
 
     # Ingestion & Clinical Data Actions
     STUDY_INGESTED = "Study Ingested"
@@ -97,6 +98,13 @@ class AuditAction(str, Enum):
     SYSTEM_BOOTSTRAPPED = "System Bootstrapped"
     STORAGE_FILE_WRITTEN = "Storage File Written"
     STORAGE_FILE_DELETED = "Storage File Deleted"
+    STORAGE_MIGRATION_STARTED = "Storage Migration Started"
+    STORAGE_MIGRATION_PAUSED = "Storage Migration Paused"
+    STORAGE_MIGRATION_RESUMED = "Storage Migration Resumed"
+    STORAGE_MIGRATION_CANCELLED = "Storage Migration Cancelled"
+    STORAGE_MIGRATION_COMPLETED = "Storage Migration Completed"
+    STORAGE_MIGRATION_FAILED = "Storage Migration Failed"
+    STORAGE_SOURCE_PURGED = "Storage Source Purged"
 
 
 class AuditNode(AuditableNode):

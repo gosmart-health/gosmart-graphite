@@ -19,7 +19,9 @@ from gosmart_graphite.core.config import get_settings
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.model.audit import AuditAction
 from gosmart_graphite.model.graph import TransferStatusNode
+from gosmart_graphite.model.media import StorageScheme
 from gosmart_graphite.service.graph_service import graph_service
+from gosmart_graphite.service.media_service import media_service
 from gosmart_graphite.service.transcode_service import (
     classify_dataset,
     preferred_transfer_syntaxes_for_category,
@@ -103,42 +105,83 @@ class DicomStoreWorkerActor(pykka.ThreadingActor):
 
         if isinstance(inst, (str, Path)):
             inst_str = str(inst)
-            if inst_str.startswith("file://") or "/" in inst_str or "\\" in inst_str:
-                clean_path = inst_str.replace("file://", "")
-                p = Path(clean_path)
+            if inst_str.startswith(("file://", "gs://", "gcs://", "s3://", "s3a://", "az://", "azure://")):
+                canonical_uri = media_service.canonicalize_uri(inst_str)
+                parsed = media_service.parse_uri(canonical_uri)
+                if parsed.scheme in (StorageScheme.FILE, StorageScheme.UNC):
+                    p = Path(parsed.fsspec_path)
+                    if p.exists():
+                        try:
+                            ds = pydicom.dcmread(p)
+                            file_size = p.stat().st_size
+                            return ds, f"file://{p.resolve().as_posix()}", file_size
+                        except Exception as e:
+                            logger.error("read_dicom_file_failed", path=str(p), error=str(e))
+                            return None, inst_str, 0
+                else:
+                    try:
+                        ds = media_service.read_dicom_sync(canonical_uri)
+                        meta = media_service.stat_sync(canonical_uri)
+                        return ds, canonical_uri, meta.size_bytes
+                    except Exception as e:
+                        logger.error("read_dicom_cloud_failed", uri=canonical_uri, error=str(e))
+                        return None, canonical_uri, 0
+            elif "/" in inst_str or "\\" in inst_str:
+                p = Path(inst_str)
                 if p.exists():
                     try:
                         ds = pydicom.dcmread(p)
                         file_size = p.stat().st_size
-                        return ds, f"file://{p.resolve()}", file_size
+                        return ds, f"file://{p.resolve().as_posix()}", file_size
                     except Exception as e:
                         logger.error("read_dicom_file_failed", path=str(p), error=str(e))
                         return None, inst_str, 0
 
-            # SOP Instance UID fallback - resolve from storage root
+            # SOP Instance UID fallback - resolve from storage root (local or cloud)
             storage_root = self.settings.STORAGE_ROOT_URI.rstrip("/")
-            candidate_path = Path(f"{storage_root.replace('file://', '')}/{inst_str}.dcm")
-            if candidate_path.exists():
+            candidate_uri = media_service.canonicalize_uri(f"{storage_root}/{inst_str}.dcm")
+            parsed_cand = media_service.parse_uri(candidate_uri)
+            if parsed_cand.scheme in (StorageScheme.FILE, StorageScheme.UNC):
+                candidate_path = Path(parsed_cand.fsspec_path)
+                if candidate_path.exists():
+                    try:
+                        ds = pydicom.dcmread(candidate_path)
+                        file_size = candidate_path.stat().st_size
+                        return ds, f"file://{candidate_path.resolve().as_posix()}", file_size
+                    except Exception as e:
+                        logger.error("read_dicom_sop_failed", sop_uid=inst_str, error=str(e))
+                        return None, inst_str, 0
+            else:
                 try:
-                    ds = pydicom.dcmread(candidate_path)
-                    file_size = candidate_path.stat().st_size
-                    return ds, f"file://{candidate_path.resolve()}", file_size
+                    if media_service.exists_sync(candidate_uri):
+                        ds = media_service.read_dicom_sync(candidate_uri)
+                        meta = media_service.stat_sync(candidate_uri)
+                        return ds, candidate_uri, meta.size_bytes
                 except Exception as e:
-                    logger.error("read_dicom_sop_failed", sop_uid=inst_str, error=str(e))
-                    return None, inst_str, 0
+                    logger.error("read_dicom_sop_cloud_failed", sop_uid=inst_str, uri=candidate_uri, error=str(e))
+                    return None, candidate_uri, 0
 
         if isinstance(inst, dict):
             storage_uri = inst.get("storage_uri")
             if storage_uri:
-                clean_path = storage_uri.replace("file://", "")
-                p = Path(clean_path)
-                if p.exists():
+                canonical_uri = media_service.canonicalize_uri(storage_uri)
+                parsed = media_service.parse_uri(canonical_uri)
+                if parsed.scheme in (StorageScheme.FILE, StorageScheme.UNC):
+                    p = Path(parsed.fsspec_path)
+                    if p.exists():
+                        try:
+                            ds = pydicom.dcmread(p)
+                            file_size = p.stat().st_size
+                            return ds, storage_uri, file_size
+                        except Exception:
+                            pass
+                else:
                     try:
-                        ds = pydicom.dcmread(p)
-                        file_size = p.stat().st_size
-                        return ds, storage_uri, file_size
-                    except Exception:
-                        pass
+                        ds = media_service.read_dicom_sync(canonical_uri)
+                        meta = media_service.stat_sync(canonical_uri)
+                        return ds, canonical_uri, meta.size_bytes
+                    except Exception as e:
+                        logger.error("read_dicom_dict_cloud_failed", uri=canonical_uri, error=str(e))
 
         return None, str(inst), 0
 

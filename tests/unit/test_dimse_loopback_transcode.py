@@ -168,7 +168,7 @@ def test_c_move_loopback_monochrome_transcodes_to_jpeg2000_lossless_and_caches(t
             ),
             patch(
                 "gosmart_graphite.actor.transcode_actor.graph_service.get_cached_representation_sync",
-                side_effect=lambda sop, tk: saved_reps[tk].model_dump() if tk in saved_reps else None,
+                side_effect=lambda sop, tk, **_kwargs: saved_reps[tk].model_dump() if tk in saved_reps else None,
             ),
             patch(
                 "gosmart_graphite.actor.transcode_actor.graph_service.save_representation_sync",
@@ -274,7 +274,7 @@ def test_c_move_loopback_color_us_picks_jpeg_process1_over_jpeg2000(tmp_path: Pa
             ),
             patch(
                 "gosmart_graphite.actor.transcode_actor.graph_service.get_cached_representation_sync",
-                side_effect=lambda sop, tk: saved_reps[tk].model_dump() if tk in saved_reps else None,
+                side_effect=lambda sop, tk, **_kwargs: saved_reps[tk].model_dump() if tk in saved_reps else None,
             ),
             patch(
                 "gosmart_graphite.actor.transcode_actor.graph_service.save_representation_sync",

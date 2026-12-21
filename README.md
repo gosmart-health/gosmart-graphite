@@ -12,9 +12,10 @@ A high-performance **DICOM and FHIR Knowledge Graph** backend server powered by
 
 Full user-facing documentation — covering **Getting Started**, **Docker & Local
 Installation**, **Configuration** (`GOSMART_GS_*`, DICOM, FHIR, LLM,
-Bootstrapping & Administration), **DICOM Conformance Statement**, **Cypher
-Query Guide**, **Testing & Ecosystem**, and **MCP for AI Agents** — is hosted
-at:
+Bootstrapping & Administration), **CLI Reference** (`gosmart-graphite` /
+`gosmart-gs`, `configure`, `migrate`, `cli.admin`), **DICOM Conformance
+Statement**, **Cypher Query Guide**, **Testing & Ecosystem**, and **MCP for AI
+Agents** — is hosted at:
 
 - **Online Documentation:** [https://gosmart.health/docs/graphite](https://gosmart.health/docs/graphite)
 
