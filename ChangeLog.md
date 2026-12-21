@@ -10,6 +10,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Please be aware that this product is still in active development with
 > rapid development iterations and frequent breaking changes.
 
+## [0.1.3] - 2026-12-21
+
+### Added
+
+- **Bidirectional Storage Migration (`StorageMigrationService` / `StorageMigrationActor`)**: Added local-to-cloud and cloud-to-local migration support with Neo4j `StorageMigrationJob` tracking (`db/migration_schema.cypher`), `InstanceNode` `previous_storage_uri` tracking, audit events, and verification/reconciliation/rollback workflows (#20).
+- **Migration Surfaces (CLI, API, MCP)**: Exposed storage migration via REST API (`/storage` endpoints), CLI (`gosmart-graphite migrate`), and MCP tools, along with `GOSMART_GS_STORAGE_MIGRATION_*` and `AWS_PROFILE` configuration settings.
+- **DevOps & Maintenance Scripts**: Added `devop-scripts/migrate_to_bucket.sh`, `devop-scripts/purge_missing_instances.py` (dry-run by default with `--delete` and `--prune-empty`), and `scripts/backfill_instance_metadata.py` for backfilling missing DICOM pixel/transfer-syntax metadata on legacy `Instance` nodes.
+- **CLI Reference Documentation**: Added a CLI Reference section to the Zensical docs covering `admin`, `commands`, `configure`, and `migrate`, and updated `docs/zensical/zensical.toml`, `README.md`, and environment variable docs.
+
+### Fixed
+
+- **Cloudflare R2 / S3-Compatible `SignatureDoesNotMatch`**: Configured `MediaService` S3 clients with custom `AWS_ENDPOINT_URL` to strip trailing slashes and apply `signature_version="s3v4"`, path-style addressing, and `request_checksum_calculation` / `response_checksum_validation = "when_required"` for compatibility with `botocore >= 1.36` (verified against GCS and Cloudflare R2).
+- **Redundant Storage Reads During C-MOVE**: Cached `_classify_instance_record()` results and parsed DICOM header metadata on instance records in `PyNetDicomService` so `build_outbound_move_contexts()` and `_prepare_dataset_for_subop()` do not download the same object twice.
+- **Migration Job Lookup by `job_key`**: Updated `StorageMigrationService.get_job_sync()` to match either `id` or `job_key` so `mig-...` keys work directly in CLI commands like `migrate rollback`.
+- **Cloud Storage Handling in DICOM Services**: Added cloud URI support in `DicomStoreScuActor`, local staging for cloud-backed uploads in `DicomIngestionActor`, and guards in `get_storage_path()` for `dicom_service` and `dicomweb_service`.
+
+### Changed
+
+- **Cleaner Retrieval & Cache Lookup Logs**: Added `include_wado_fields` to `GraphService.get_cached_representation_sync()` (set to `False` in `DicomTranscodeActor._handle_transcode_dicom()`) to avoid unused `wado_*` Neo4j `01N52` warnings, and raised `openjpeg.encode` and `gcsfs` logger levels to `WARNING`.
+
 ## [0.1.2] - 2026-12-19
 
 ### Added
