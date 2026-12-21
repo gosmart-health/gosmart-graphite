@@ -214,16 +214,128 @@ async def dump_dicom_instance(
     return markdown
 
 
+async def _resolve_mcp_accessible_group_ids() -> Optional[List[str]]:
+    """Resolve accessible group IDs for the current authenticated MCP user, if any."""
+    user = get_current_mcp_user()
+    if user is None:
+        return None
+    group_id = get_current_mcp_group()
+    group_context = {"id": group_id} if group_id else None
+    return await resolve_accessible_group_ids(user, group_context)
+
+
+def _to_json_safe(value: Any) -> Any:
+    """Recursively convert Neo4j temporal types (e.g. DateTime) into JSON-serializable primitives."""
+    if isinstance(value, dict):
+        return {k: _to_json_safe(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_to_json_safe(item) for item in value]
+    if hasattr(value, "iso_format") and callable(value.iso_format):
+        return value.iso_format()
+    if type(value).__module__.startswith("neo4j.time"):
+        return str(value)
+    return value
+
+
 @mcp.tool()
 async def list_patients(
     limit: int = 50,
     include_tests: bool = False,
     test_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Query list of patients and their study counts from Neo4j."""
+    """List patients with demographics, group affiliations, audit metadata, and study counts from Neo4j.
+
+    Prefer this tool over execute_cypher for patient listing requests.
+    """
     patients = await graph_service.list_patients(limit=limit, include_tests=include_tests, test_id=test_id)
     logger.info("mcp_patients_queried", count=len(patients), limit=limit, include_tests=include_tests)
-    return patients
+    return _to_json_safe(patients)
+
+
+@mcp.tool()
+async def list_studies(
+    patient_id: Optional[str] = None,
+    patient_name: Optional[str] = None,
+    study_uid: Optional[str] = None,
+    study_date: Optional[str] = None,
+    accession_number: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """List DICOM studies with patient demographics, modalities, series counts, and instance counts.
+
+    Prefer this tool over execute_cypher for study listing requests (e.g. 'Give me the latest 10 studies').
+    Results are ordered by study_date DESC, study_time DESC.
+    """
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    studies = await graph_service.search_studies_qido(
+        patient_id=patient_id,
+        patient_name=patient_name,
+        study_uid=study_uid,
+        study_date=study_date,
+        accession_number=accession_number,
+        include_tests=include_tests,
+        test_id=test_id,
+        accessible_group_ids=accessible_group_ids,
+        limit=limit,
+    )
+    logger.info("mcp_studies_queried", count=len(studies), limit=limit, include_tests=include_tests)
+    return {"studies": studies, "count": len(studies)}
+
+
+@mcp.tool()
+async def list_series(
+    study_uid: Optional[str] = None,
+    series_uid: Optional[str] = None,
+    modality: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """List DICOM series with modality, description, body part examined, and instance counts.
+
+    Prefer this tool over execute_cypher for series listing requests.
+    """
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    series = await graph_service.search_series_qido(
+        study_uid=study_uid,
+        series_uid=series_uid,
+        modality=modality,
+        include_tests=include_tests,
+        test_id=test_id,
+        accessible_group_ids=accessible_group_ids,
+        limit=limit,
+    )
+    logger.info("mcp_series_queried", count=len(series), limit=limit, include_tests=include_tests)
+    return {"series": series, "count": len(series)}
+
+
+@mcp.tool()
+async def list_instances(
+    study_uid: Optional[str] = None,
+    series_uid: Optional[str] = None,
+    sop_uid: Optional[str] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    limit: int = 50,
+) -> Dict[str, Any]:
+    """List DICOM instances with SOP UIDs, class UID, instance number, and storage URI.
+
+    Prefer this tool over execute_cypher for instance listing requests.
+    """
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    instances = await graph_service.search_instances_qido(
+        study_uid=study_uid,
+        series_uid=series_uid,
+        sop_uid=sop_uid,
+        include_tests=include_tests,
+        test_id=test_id,
+        accessible_group_ids=accessible_group_ids,
+        limit=limit,
+    )
+    logger.info("mcp_instances_queried", count=len(instances), limit=limit, include_tests=include_tests)
+    return {"instances": instances, "count": len(instances)}
 
 
 @mcp.tool()
@@ -234,7 +346,7 @@ async def get_patient_graph(
     """Retrieve full DICOM graph hierarchy (Patient -> Studies -> Series -> Instances) for a patient."""
     graph_data = await graph_service.get_patient_graph(patient_id=patient_id, include_tests=include_tests)
     logger.info("mcp_patient_graph_queried", patient_id=patient_id, found=bool(graph_data), include_tests=include_tests)
-    return graph_data
+    return _to_json_safe(graph_data)
 
 
 @mcp.tool()
@@ -277,7 +389,7 @@ async def execute_cypher(query: str, parameters_json: Optional[str] = None) -> L
     params = json.loads(parameters_json) if parameters_json else {}
     records = await graph_service.execute_custom_query(query, params)
     logger.info("mcp_cypher_executed", query=query, record_count=len(records))
-    return records
+    return _to_json_safe(records)
 
 
 @mcp.tool()

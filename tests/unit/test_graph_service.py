@@ -1,3 +1,5 @@
+import pytest
+
 from gosmart_graphite.model.auditable import (
     generate_deterministic_id,
     is_negated_relation_type,
@@ -106,3 +108,35 @@ def test_hierarchy_to_nodes_and_relations():
     assert r_ps.start_node_id == p.id
     assert r_ps.end_node_id == s.id
     assert r_ps.test_id == "test_session_1"
+
+
+@pytest.mark.anyio
+async def test_list_patients_includes_groups_and_distinct_study_count():
+    """Verify list_patients Cypher query returns group affiliations without inflating study_count."""
+    from unittest.mock import AsyncMock
+
+    from gosmart_graphite.service.graph_service import GraphService
+
+    mock_client = AsyncMock()
+    mock_client.execute_query = AsyncMock(
+        return_value=[
+            {
+                "patient_id": "PT-001",
+                "patient_name": "DOE^JANE",
+                "patient_birth_date": "19800101",
+                "patient_sex": "F",
+                "groups": ["GoSmart Health"],
+                "study_count": 2,
+            }
+        ]
+    )
+    svc = GraphService(client=mock_client)
+    res = await svc.list_patients(limit=10)
+
+    assert res[0]["groups"] == ["GoSmart Health"]
+    assert res[0]["patient_sex"] == "F"
+    assert res[0]["patient_birth_date"] == "19800101"
+    cypher = mock_client.execute_query.await_args.args[0]
+    assert "OPTIONAL MATCH (p)-[:BELONGS_TO]->(g:Group)" in cypher
+    assert "collect(distinct g.name) AS groups" in cypher
+    assert "count(distinct s) AS study_count" in cypher

@@ -20,6 +20,9 @@ to hold the **PLATFORM_ADMIN** role (marked :material-shield-lock: **admin**).
 | Tool | Purpose | Key parameters |
 |:-----|:--------|:---------------|
 | `list_patients` | List patients and their study counts. | `limit`, `include_tests`, `test_id` |
+| `list_studies` | List DICOM studies with patient demographics, modalities, series counts, and instance counts (ordered by `study_date DESC, study_time DESC`). Returns `{"studies": [...], "count": N}`. | `patient_id`, `patient_name`, `study_uid`, `study_date`, `accession_number`, `include_tests`, `test_id`, `limit` |
+| `list_series` | List DICOM series with modality, description, body part examined, and instance counts. Returns `{"series": [...], "count": N}`. | `study_uid`, `series_uid`, `modality`, `include_tests`, `test_id`, `limit` |
+| `list_instances` | List DICOM instances with SOP UIDs, class UID, instance number, and storage URI. Returns `{"instances": [...], "count": N}`. | `study_uid`, `series_uid`, `sop_uid`, `include_tests`, `test_id`, `limit` |
 | `get_patient_graph` | Retrieve the full hierarchy `Patient → Studies → Series → Instances` for a patient. | `patient_id`, `include_tests` |
 | `soft_delete_relationship` | Atomically soft-delete a relationship (clones properties to `NOT_<rel_type>`). | `start_node_id`, `end_node_id`, `rel_type` |
 | `restore_relationship` | Atomically restore a soft-deleted relationship back to `<rel_type>`. | `start_node_id`, `end_node_id`, `rel_type` |
