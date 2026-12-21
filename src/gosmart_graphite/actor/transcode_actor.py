@@ -88,7 +88,7 @@ class DicomTranscodeWorkerActor(pykka.ThreadingActor):
 
         # 1. Check Neo4j :HAS_REPRESENTATION cache first for cacheable compressed targets
         if is_cacheable and sop_uid:
-            cached_rep = graph_service.get_cached_representation_sync(sop_uid, transform_key)
+            cached_rep = graph_service.get_cached_representation_sync(sop_uid, transform_key, include_wado_fields=False)
             if cached_rep and cached_rep.get("storage_uri"):
                 cached_uri = cached_rep["storage_uri"]
                 try:

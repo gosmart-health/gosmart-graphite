@@ -20,6 +20,7 @@ SCHEMA_SCRIPT_FILES: tuple[str, ...] = (
     "dicom_schema.cypher",
     "fhir_schema.cypher",
     "embedding_schema.cypher",
+    "migration_schema.cypher",
 )
 
 _DEFAULT_SCHEMA_DIR = Path(__file__).resolve().parent

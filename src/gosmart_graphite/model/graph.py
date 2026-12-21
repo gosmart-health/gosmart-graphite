@@ -63,6 +63,18 @@ class InstanceNode(AuditableNode):
     transfer_syntax_uid: Optional[str] = Field(None, description="Transfer Syntax UID (0002,0010)")
     transfer_syntax_name: Optional[str] = Field(None, description="Human-readable Transfer Syntax Name")
     storage_uri: Optional[str] = Field(None, description="URI where the raw DICOM file is persisted")
+    previous_storage_uri: Optional[str] = Field(
+        None,
+        description="Previous storage URI recorded before the most recent storage migration (for rollback)",
+    )
+    content_sha256: Optional[str] = Field(
+        None,
+        description="SHA-256 hex digest computed during streaming storage migration",
+    )
+    storage_migrated_at: Optional[datetime] = Field(
+        None,
+        description="UTC timestamp of the most recent storage migration commit",
+    )
     file_size_bytes: Optional[int] = Field(None, description="File size in bytes")
 
     # Image pixel header metadata (for fast transfer syntax negotiation & WADO rendering)

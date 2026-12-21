@@ -109,6 +109,13 @@ def test_structlog_json_values_and_context():
                     root.removeHandler(h)
 
 
+def test_noisy_library_loggers_set_to_warning(tmp_path: Path):
+    settings = Settings(LOG_TO_FILE=False, LOG_LEVEL="INFO")
+    setup_logging(settings)
+    assert logging.getLogger("openjpeg.encode").level == logging.WARNING
+    assert logging.getLogger("gcsfs").level == logging.WARNING
+
+
 def test_neo4j_already_exists_notification_filter():
     """Verify that verbose Neo4j schema 'already exists' notifications are suppressed."""
     filter_instance = Neo4jAlreadyExistsLogFilter()

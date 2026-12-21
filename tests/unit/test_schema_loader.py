@@ -30,6 +30,7 @@ def test_schema_manifest_matches_committed_cypher_files() -> None:
         "dicom_schema.cypher",
         "fhir_schema.cypher",
         "embedding_schema.cypher",
+        "migration_schema.cypher",
     )
     committed_files = sorted(p.name for p in _DB_DIR.glob("*.cypher"))
     assert committed_files == sorted(SCHEMA_SCRIPT_FILES)

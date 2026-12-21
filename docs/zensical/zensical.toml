@@ -39,6 +39,13 @@ nav = [
     { "FHIR Configuration" = "configuration/fhir-configuration.md" },
     { "LLM Configurations" = "configuration/llm-configurations.md" },
   ] },
+  { "CLI Reference" = [
+    { "Overview" = "cli/index.md" },
+    { "Core Commands" = "cli/commands.md" },
+    { "configure" = "cli/configure.md" },
+    { "migrate" = "cli/migrate.md" },
+    { "admin" = "cli/admin.md" },
+  ] },
   { "MCP (AI Agents)" = [
     { "Overview" = "mcp/index.md" },
     { "Tool Catalog" = "mcp/tools.md" },

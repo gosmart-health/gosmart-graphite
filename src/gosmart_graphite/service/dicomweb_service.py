@@ -144,8 +144,15 @@ class DicomWebService:
 
     def get_storage_path(self) -> Path:
         raw_uri = self.settings.STORAGE_ROOT_URI
+        if raw_uri.lower().startswith(
+            ("gs://", "gcs://", "s3://", "s3a://", "az://", "azure://", "abfs://", "abfss://")
+        ):
+            raise ValueError(
+                f"STORAGE_ROOT_URI points to cloud storage ({raw_uri}); local Path is unavailable. "
+                "Use media_service instead."
+            )
         if raw_uri.startswith("file://"):
-            return Path(raw_uri.replace("file://", ""))
+            return Path(raw_uri[7:])
         return Path(raw_uri)
 
     def search_studies(

@@ -232,7 +232,7 @@ def test_wado_rs_accept_transfer_syntax_jpeg2000_lossless(client: TestClient, tm
         ),
         patch(
             "gosmart_graphite.actor.transcode_actor.graph_service.get_cached_representation_sync",
-            side_effect=lambda sop, tk: saved_reps.get(tk),
+            side_effect=lambda sop, tk, **_kwargs: saved_reps.get(tk),
         ),
         patch(
             "gosmart_graphite.actor.transcode_actor.graph_service.save_representation_sync",
