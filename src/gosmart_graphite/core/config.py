@@ -33,7 +33,7 @@ class Settings(BaseSettings):
 
     # Server Core Settings
     APP_NAME: str = Field(default="Gosmart.Health GRAPHITE", description="Application Name")
-    APP_VERSION: str = Field(default="0.1.2", description="API Version")
+    APP_VERSION: str = Field(default="0.1.3", description="API Version")
     DEBUG: bool = Field(default=False, description="Debug mode flag")
     DEV_MODE: bool = Field(
         default=False,
