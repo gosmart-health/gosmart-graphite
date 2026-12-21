@@ -247,7 +247,13 @@ async def list_patients(
 
     Prefer this tool over execute_cypher for patient listing requests.
     """
-    patients = await graph_service.list_patients(limit=limit, include_tests=include_tests, test_id=test_id)
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    patients = await graph_service.list_patients(
+        limit=limit,
+        include_tests=include_tests,
+        test_id=test_id,
+        accessible_group_ids=accessible_group_ids,
+    )
     logger.info("mcp_patients_queried", count=len(patients), limit=limit, include_tests=include_tests)
     return _to_json_safe(patients)
 

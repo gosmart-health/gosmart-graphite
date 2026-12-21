@@ -1056,6 +1056,7 @@ class GraphService:
         limit: int = 50,
         include_tests: bool = False,
         test_id: Optional[str] = None,
+        accessible_group_ids: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """List patients with study counts and group affiliations, omitting deleted/expired and test nodes."""
         query = """
@@ -1069,6 +1070,8 @@ class GraphService:
           AND (s.ExpiresAt IS NULL OR s.ExpiresAt > datetime({timezone: 'UTC'}))
         OPTIONAL MATCH (p)-[:BELONGS_TO]->(g:Group)
         WHERE (g.Action IS NULL OR g.Action <> 'DELETE')
+        WITH p, s, g
+        WHERE ($accessible_group_ids IS NULL OR g.id IN $accessible_group_ids)
         RETURN p.id AS id,
                p.patient_id AS patient_id,
                p.patient_name AS patient_name,
@@ -1087,7 +1090,12 @@ class GraphService:
         """
         return await self.client.execute_query(
             query,
-            {"limit": limit, "include_tests": include_tests, "test_id": test_id},
+            {
+                "limit": limit,
+                "include_tests": include_tests,
+                "test_id": test_id,
+                "accessible_group_ids": accessible_group_ids,
+            },
         )
 
     async def restore_node(

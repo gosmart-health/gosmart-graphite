@@ -138,5 +138,7 @@ async def test_list_patients_includes_groups_and_distinct_study_count():
     assert res[0]["patient_birth_date"] == "19800101"
     cypher = mock_client.execute_query.await_args.args[0]
     assert "OPTIONAL MATCH (p)-[:BELONGS_TO]->(g:Group)" in cypher
+    assert "WHERE ($accessible_group_ids IS NULL OR g.id IN $accessible_group_ids)" in cypher
     assert "collect(distinct g.name) AS groups" in cypher
     assert "count(distinct s) AS study_count" in cypher
+    assert mock_client.execute_query.await_args.args[1]["accessible_group_ids"] is None

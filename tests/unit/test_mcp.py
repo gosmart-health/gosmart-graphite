@@ -319,7 +319,7 @@ async def test_mcp_list_patients_and_cypher_serialize_neo4j_datetime():
         }
     ]
     with (
-        patch.object(graph_service, "list_patients", new=AsyncMock(return_value=sample_patients)),
+        patch.object(graph_service, "list_patients", new=AsyncMock(return_value=sample_patients)) as mock_list_patients,
         patch.object(graph_service, "execute_custom_query", new=AsyncMock(return_value=sample_patients)),
     ):
         r_patients = await mcp.call_tool("list_patients", {"limit": 10})
@@ -332,3 +332,29 @@ async def test_mcp_list_patients_and_cypher_serialize_neo4j_datetime():
     assert p_payload[0]["CreatedAt"] == ts.iso_format()
     assert p_payload[0]["groups"] == ["GoSmart Health"]
     assert c_payload[0]["ActedAt"] == ts.iso_format()
+    assert mock_list_patients.await_args.kwargs["accessible_group_ids"] is None
+
+
+@pytest.mark.anyio
+async def test_mcp_list_patients_enforces_rebac():
+    token = _current_mcp_user.set({"id": "user-mcp-pat", "system_roles": ["USER"]})
+    try:
+        with (
+            patch.object(
+                group_service,
+                "get_effective_accessible_groups",
+                new=AsyncMock(return_value=[{"id": "grp-clinic-c"}]),
+            ),
+            patch.object(graph_service, "list_patients", new=AsyncMock(return_value=[])) as mock_list_patients,
+        ):
+            res = await mcp.call_tool("list_patients", {"limit": 5})
+    finally:
+        _current_mcp_user.reset(token)
+
+    assert not res.is_error
+    mock_list_patients.assert_awaited_once_with(
+        limit=5,
+        include_tests=False,
+        test_id=None,
+        accessible_group_ids=["grp-clinic-c"],
+    )

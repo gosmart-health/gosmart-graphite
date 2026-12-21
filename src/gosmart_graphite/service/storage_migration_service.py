@@ -159,12 +159,15 @@ class StorageMigrationService:
     def _validate_local_root_allowed(self, local_uri: str, enforce_allowlist: bool = True) -> None:
         if not enforce_allowlist:
             return
-        allowed = self._get_allowed_local_roots_sync()
-        if not allowed:
-            return
         parsed = self.media.parse_uri(local_uri)
         if parsed.scheme not in _LOCAL_SCHEMES:
             return
+        allowed = self._get_allowed_local_roots_sync()
+        if not allowed:
+            raise ValueError(
+                "No allowed local migration roots are configured. "
+                "Configure GOSMART_GS_STORAGE_MIGRATION_ALLOW_LOCAL_ROOTS or a local storage root."
+            )
         target = Path(parsed.fsspec_path).resolve()
         for root in allowed:
             try:
@@ -701,6 +704,7 @@ class StorageMigrationService:
         expected_src_uri: str,
         dest_uri: str,
         sha256: Optional[str],
+        migration_job_id: Optional[str] = None,
         invalidate_representations: bool = True,
         acted_by: str = "system",
     ) -> Tuple[bool, int]:
@@ -715,6 +719,7 @@ class StorageMigrationService:
         SET i.previous_storage_uri = i.storage_uri,
             i.storage_uri = $dest_uri,
             i.content_sha256 = coalesce($sha256, i.content_sha256),
+            i.last_migration_job_id = coalesce($migration_job_id, i.last_migration_job_id),
             i.storage_migrated_at = datetime({timezone: 'UTC'}),
             i.Action = 'UPDATE',
             i.ActedAt = datetime({timezone: 'UTC'}),
@@ -742,6 +747,7 @@ class StorageMigrationService:
                 expected_src_uri=expected_src_uri,
                 dest_uri=dest_uri,
                 sha256=sha256,
+                migration_job_id=migration_job_id,
                 invalidate_representations=invalidate_representations,
                 acted_by=acted_by,
             ).single()
@@ -773,38 +779,22 @@ class StorageMigrationService:
         raw_src_uri = str(instance["storage_uri"])
         canon_src_uri = self.media.canonicalize_uri(raw_src_uri)
         dest_uri = self.derive_dest_uri(canon_src_uri, source_root_uri, dest_root_uri)
-        expected_size = instance.get("file_size_bytes")
 
         try:
-            # Idempotency fast path: if destination already exists with matching size, skip re-upload
-            already_present = False
-            copy_result: Dict[str, Any] = {"bytes_copied": 0, "sha256": None, "attempts": 1}
-            if self.media.exists_sync(dest_uri):
-                dst_meta = self.media.stat_sync(dest_uri)
-                src_size: Optional[int] = int(expected_size) if expected_size else None
-                if src_size is None and self.media.exists_sync(canon_src_uri):
-                    src_size = self.media.stat_sync(canon_src_uri).size_bytes
-                if src_size is not None and dst_meta.size_bytes == src_size:
-                    already_present = True
-                    copy_result = {
-                        "bytes_copied": 0,
-                        "sha256": instance.get("content_sha256"),
-                        "attempts": 0,
-                    }
-
-            if not already_present:
-                copy_result = self.media.stream_copy_and_verify_sync(
-                    canon_src_uri,
-                    dest_uri,
-                    verify_mode=verify_mode,
-                    bandwidth_limiter=bandwidth_limiter,
-                )
+            # Always copy and verify according to verify_mode; size alone cannot guarantee identical content.
+            copy_result = self.media.stream_copy_and_verify_sync(
+                canon_src_uri,
+                dest_uri,
+                verify_mode=verify_mode,
+                bandwidth_limiter=bandwidth_limiter,
+            )
 
             updated, invalidated_reps = self.commit_instance_uri_sync(
                 instance_id=instance_id,
                 expected_src_uri=raw_src_uri,
                 dest_uri=dest_uri,
                 sha256=copy_result.get("sha256"),
+                migration_job_id=job_id,
                 invalidate_representations=invalidate_representations,
                 acted_by=acted_by,
             )
@@ -832,7 +822,7 @@ class StorageMigrationService:
                     )
 
             return {
-                "outcome": "SKIPPED_ALREADY_MIGRATED" if already_present else "COMPLETED",
+                "outcome": "COMPLETED",
                 "instance_id": instance_id,
                 "bytes_copied": int(copy_result.get("bytes_copied") or 0),
                 "representations_invalidated": invalidated_reps,
@@ -942,6 +932,7 @@ class StorageMigrationService:
         query = """
         MATCH (i:Instance)
         WHERE (i.Action IS NULL OR i.Action <> 'DELETE')
+          AND i.last_migration_job_id = $job_id
           AND i.previous_storage_uri IS NOT NULL
           AND i.storage_uri IS NOT NULL
         RETURN i.id AS id,
@@ -954,7 +945,7 @@ class StorageMigrationService:
         errors = 0
         driver = self.client.get_sync_driver()
         with driver.session(database=self.client.settings.DB_DATABASE) as session:
-            for rec in session.run(query):
+            for rec in session.run(query, job_id=job_id):
                 data = rec.data()
                 prev_ok, _ = self.uri_matches_root(str(data["previous_storage_uri"]), canon_src)
                 curr_ok, _ = self.uri_matches_root(str(data["storage_uri"]), canon_dst)
@@ -1009,6 +1000,7 @@ class StorageMigrationService:
         query = """
         MATCH (se:Series)-[r:HAS_INSTANCE]->(i:Instance)
         WHERE (i.Action IS NULL OR i.Action <> 'DELETE')
+          AND i.last_migration_job_id = $job_id
           AND i.previous_storage_uri IS NOT NULL
           AND i.storage_uri IS NOT NULL
         RETURN i.id AS id,
@@ -1018,6 +1010,7 @@ class StorageMigrationService:
         restore_cypher = """
         MATCH (se:Series)-[r:HAS_INSTANCE]->(i:Instance {id: $instance_id})
         WHERE i.storage_uri = $current_uri
+          AND i.last_migration_job_id = $job_id
         SET i.storage_uri = $previous_uri,
             i.previous_storage_uri = $current_uri,
             i.Action = 'UPDATE',
@@ -1032,7 +1025,7 @@ class StorageMigrationService:
         skipped = 0
         driver = self.client.get_sync_driver()
         with driver.session(database=self.client.settings.DB_DATABASE) as session:
-            rows = [r.data() for r in session.run(query)]
+            rows = [r.data() for r in session.run(query, job_id=job_id)]
             for data in rows:
                 prev_ok, _ = self.uri_matches_root(str(data["previous_storage_uri"]), canon_src)
                 curr_ok, _ = self.uri_matches_root(str(data["storage_uri"]), canon_dst)
@@ -1047,6 +1040,7 @@ class StorageMigrationService:
                     instance_id=data["id"],
                     current_uri=data["storage_uri"],
                     previous_uri=data["previous_storage_uri"],
+                    job_id=job_id,
                     acted_by=acted_by,
                 ).single()
                 if rec and rec.get("restored_id"):
