@@ -654,14 +654,28 @@ class GraphService:
         self,
         sop_uid: str,
         transform_key: str,
+        *,
+        include_wado_fields: bool = True,
     ) -> Optional[Dict[str, Any]]:
         """Look up a single active cached :HAS_REPRESENTATION edge by sop_instance_uid and transform_key."""
-        query = """
-        MATCH (se:Series)-[rep:HAS_REPRESENTATION {transform_key: $transform_key}]->(
-            i:Instance {sop_instance_uid: $sop_uid}
+        wado_projection = (
+            """,
+               rep.wado_frame AS wado_frame,
+               rep.wado_quality AS wado_quality,
+               rep.wado_rows AS wado_rows,
+               rep.wado_columns AS wado_columns,
+               rep.wado_window_center AS wado_window_center,
+               rep.wado_window_width AS wado_window_width,
+               rep.wado_window_shape AS wado_window_shape"""
+            if include_wado_fields
+            else ""
+        )
+        query = f"""
+        MATCH (se:Series)-[rep:HAS_REPRESENTATION {{transform_key: $transform_key}}]->(
+            i:Instance {{sop_instance_uid: $sop_uid}}
         )
         WHERE (rep.Action IS NULL OR rep.Action <> 'DELETE')
-          AND (rep.ExpiresAt IS NULL OR rep.ExpiresAt > datetime({timezone: 'UTC'}))
+          AND (rep.ExpiresAt IS NULL OR rep.ExpiresAt > datetime({{timezone: 'UTC'}}))
           AND (i.Action IS NULL OR i.Action <> 'DELETE')
         RETURN rep.id AS id,
                se.id AS series_node_id,
@@ -672,14 +686,7 @@ class GraphService:
                rep.transfer_syntax_name AS transfer_syntax_name,
                rep.media_type AS media_type,
                rep.storage_uri AS storage_uri,
-               rep.file_size_bytes AS file_size_bytes,
-               rep.wado_frame AS wado_frame,
-               rep.wado_quality AS wado_quality,
-               rep.wado_rows AS wado_rows,
-               rep.wado_columns AS wado_columns,
-               rep.wado_window_center AS wado_window_center,
-               rep.wado_window_width AS wado_window_width,
-               rep.wado_window_shape AS wado_window_shape
+               rep.file_size_bytes AS file_size_bytes{wado_projection}
         LIMIT 1
         """
         try:

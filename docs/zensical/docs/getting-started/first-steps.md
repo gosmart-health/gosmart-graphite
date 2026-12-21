@@ -103,7 +103,8 @@ See [Utterance Examples](../mcp/utterance-examples.md) for a full catalog.
 ## 7. CLI Quick Reference
 
 Both `gosmart-graphite` and the shorter alias `gosmart-gs` invoke the same
-Typer CLI:
+Typer CLI. For complete option tables, defaults, and all `migrate` and
+`cli.admin` subcommands, see the [CLI Reference](../cli/index.md).
 
 ```bash
 # Start the FastAPI server directly

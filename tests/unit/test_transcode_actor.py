@@ -62,7 +62,12 @@ def test_transcode_actor_dicom_cache_miss_then_hit(tmp_path: Path):
     ds, primary_uri = _create_mono_file(tmp_path)
     saved_rels: Dict[str, HasRepresentationRelation] = {}
 
-    def _fake_get_cached(sop_uid: str, transform_key: str) -> Optional[Dict[str, Any]]:
+    wado_flags: list[bool] = []
+
+    def _fake_get_cached(
+        sop_uid: str, transform_key: str, *, include_wado_fields: bool = True
+    ) -> Optional[Dict[str, Any]]:
+        wado_flags.append(include_wado_fields)
         rel = saved_rels.get(transform_key)
         if not rel:
             return None
@@ -100,6 +105,7 @@ def test_transcode_actor_dicom_cache_miss_then_hit(tmp_path: Path):
         assert res1["cached"] is False
         assert res1["dataset"].file_meta.TransferSyntaxUID == JPEG2000Lossless
         assert spy_tc.call_count == 1
+        assert wado_flags == [False]
         assert len(saved_rels) == 1
 
         rel = next(iter(saved_rels.values()))
