@@ -33,7 +33,8 @@ It is powered by **Python 3.14**, **FastAPI**, **Pydantic**, **Neo4j**,
 - **Built-in MCP server** — StreamableHTTP, SSE, and STDIO transports for AI
   agents such as Cursor, Cline, and AntiGravity.
 - **CLI management** — Typer-based `gosmart-graphite` / `gosmart-gs` command
-  line for serving, ingestion, querying, and configuration.
+  line for serving, ingestion, querying, configuration, and storage migration.
+  See the [CLI Reference](cli/index.md).
 
 ## How the data fits together
 
@@ -80,6 +81,10 @@ See [Configuration](configuration/index.md).
 - :material-tune: **[Configuration](configuration/index.md)**
 
   Environment variables and graph-resident DICOM, FHIR, and LLM settings.
+
+- :material-console: **[CLI Reference](cli/index.md)**
+
+  Full command and option reference for `gosmart-graphite`, `configure`, `migrate`, and `cli.admin`.
 
 - :material-robot: **[MCP for AI Agents](mcp/index.md)**
 

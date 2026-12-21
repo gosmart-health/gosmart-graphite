@@ -548,7 +548,12 @@ class StorageMigrationService:
             return _node_props_to_job_dict(rec["job"])
 
     def get_job_sync(self, job_id: str) -> Optional[Dict[str, Any]]:
-        query = "MATCH (j:StorageMigrationJob {id: $id}) RETURN properties(j) AS job"
+        query = """
+        MATCH (j:StorageMigrationJob)
+        WHERE j.id = $id OR j.job_key = $id
+        RETURN properties(j) AS job
+        LIMIT 1
+        """
         driver = self.client.get_sync_driver()
         with driver.session(database=self.client.settings.DB_DATABASE) as session:
             rec = session.run(query, id=job_id).single()

@@ -43,7 +43,8 @@ If an administrator loses access, two recovery mechanisms are available.
 ### Mechanism A: Administrative CLI Utility (Host / Container)
 
 Run [`gosmart_graphite.cli.admin`](https://github.com/gosmart-health/gosmart-graphite/blob/main/src/gosmart_graphite/cli/admin.py)
-directly on the host or inside the container:
+directly on the host or inside the container (see full option reference in
+[`cli/admin.md`](../cli/admin.md)):
 
 ```bash
 # Reset an existing administrator's password

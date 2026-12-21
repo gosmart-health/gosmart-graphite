@@ -95,6 +95,46 @@ def test_build_outbound_move_contexts_priority_order():
     assert JPEG2000Lossless not in us_ts
 
 
+def test_classify_instance_record_caches_fallback_header_read():
+    import io
+    from unittest.mock import patch
+
+    fm = FileMetaDataset()
+    fm.TransferSyntaxUID = ExplicitVRLittleEndian
+    ds = FileDataset("legacy.dcm", {}, file_meta=fm, preamble=b"\0" * 128)
+    ds.SOPClassUID = MRImageStorage
+    ds.SOPInstanceUID = generate_uid()
+    ds.Modality = "MR"
+    ds.PhotometricInterpretation = "MONOCHROME2"
+    ds.SamplesPerPixel = 1
+    ds.BitsAllocated = 16
+    ds.Rows = 4
+    ds.Columns = 4
+    ds.PixelData = np.zeros((4, 4), dtype=np.uint16).tobytes()
+
+    buf = io.BytesIO()
+    ds.save_as(buf, enforce_file_format=True)
+    raw = buf.getvalue()
+
+    inst = {
+        "sop_class_uid": str(MRImageStorage),
+        "transfer_syntax_uid": None,
+        "modality": "MR",
+        "storage_uri": "gs://fake-bucket/legacy.dcm",
+    }
+
+    with patch("gosmart_graphite.service.pynetdicom_service.media_service.read_sync", return_value=raw) as spy_read:
+        cat1, ts1 = PyNetDicomService._classify_instance_record(inst)
+        cat2, ts2 = PyNetDicomService._classify_instance_record(inst)
+
+    assert spy_read.call_count == 1
+    assert (cat1, ts1) == (cat2, ts2)
+    assert ts1 == str(ExplicitVRLittleEndian)
+    assert inst["photometric_interpretation"] == "MONOCHROME2"
+    assert inst["samples_per_pixel"] == 1
+    assert inst["bits_allocated"] == 16
+
+
 def test_build_store_contexts_priority_order():
     # Monochrome MR dataset
     fm_mr = FileMetaDataset()

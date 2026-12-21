@@ -49,6 +49,7 @@ docs/zensical/
     ├── index.md            # Introduction
     ├── getting-started/    # Installation, Docker quickstart, first steps, Cypher guide, testing ecosystem
     ├── configuration/      # Environment variables, administration, DICOM/FHIR/LLM configs, conformance statement
+    ├── cli/                # CLI Reference (core commands, configure, migrate, admin)
     ├── mcp/                # MCP setup, tool catalog, utterance examples
     └── about/              # License, release notes
 ```
