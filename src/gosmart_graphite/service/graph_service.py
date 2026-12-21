@@ -1057,7 +1057,7 @@ class GraphService:
         include_tests: bool = False,
         test_id: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """List patients with study counts, omitting deleted and expired nodes, and filtering test data."""
+        """List patients with study counts and group affiliations, omitting deleted/expired and test nodes."""
         query = """
         MATCH (p:Patient)
         WHERE ($include_tests = true OR p.test_id IS NULL OR p.test_id = '')
@@ -1067,18 +1067,21 @@ class GraphService:
         OPTIONAL MATCH (p)-[:HAS_STUDY]->(s:Study)
         WHERE (s.Action IS NULL OR s.Action <> 'DELETE')
           AND (s.ExpiresAt IS NULL OR s.ExpiresAt > datetime({timezone: 'UTC'}))
+        OPTIONAL MATCH (p)-[:BELONGS_TO]->(g:Group)
+        WHERE (g.Action IS NULL OR g.Action <> 'DELETE')
         RETURN p.id AS id,
                p.patient_id AS patient_id,
                p.patient_name AS patient_name,
                p.patient_birth_date AS patient_birth_date,
                p.patient_sex AS patient_sex,
+               collect(distinct g.name) AS groups,
                p.test_id AS test_id,
                p.Action AS Action,
                p.ActedAt AS ActedAt,
                p.ActedBy AS ActedBy,
                p.CreatedAt AS CreatedAt,
                p.ExpiresAt AS ExpiresAt,
-               count(s) AS study_count
+               count(distinct s) AS study_count
         ORDER BY p.patient_id
         LIMIT $limit
         """

@@ -319,3 +319,31 @@ def test_dump_pydicom_sanity_matches_sop_uid():
     assert str(ds.SOPInstanceUID) in md
     assert str(ds.StudyInstanceUID) in md
     assert str(ds.SeriesInstanceUID) in md
+
+
+def test_find_instance_storage_info_cloud_fallback_hit_and_miss():
+    from gosmart_graphite.service.graph_service import graph_service
+
+    sop_uid = "2.25.123456789"
+    cloud_uri = f"s3://graphite-r2-us-1/{sop_uid}.dcm"
+
+    with (
+        patch.object(dicomweb_service.settings, "STORAGE_ROOT_URI", "s3://graphite-r2-us-1"),
+        patch.object(graph_service, "get_instance_with_representations_sync", return_value=None),
+        patch.object(media_service, "exists_sync", return_value=True) as mock_exists,
+    ):
+        found = dicomweb_service.find_instance_storage_info(sop_uid)
+
+    assert found is not None
+    assert found["storage_uri"] == cloud_uri
+    mock_exists.assert_called_once_with(cloud_uri)
+
+    with (
+        patch.object(dicomweb_service.settings, "STORAGE_ROOT_URI", "s3://graphite-r2-us-1"),
+        patch.object(graph_service, "get_instance_with_representations_sync", return_value=None),
+        patch.object(media_service, "exists_sync", return_value=False) as mock_exists_miss,
+    ):
+        missing = dicomweb_service.find_instance_storage_info(sop_uid)
+
+    assert missing is None
+    mock_exists_miss.assert_called_once_with(cloud_uri)

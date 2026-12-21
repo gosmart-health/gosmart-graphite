@@ -403,9 +403,26 @@ class DicomWebService:
             except Exception as err:
                 logger.warning("wado_storage_exists_check_failed", uri=inst_info["storage_uri"], error=str(err))
 
-        # Fallback: check configured local storage path directly (only when unconstrained/admin)
+        # Fallback: check configured storage root directly (only when unconstrained/admin)
         if accessible_group_ids is None:
-            storage_path = self.get_storage_path()
+            try:
+                storage_path = self.get_storage_path()
+            except ValueError:
+                # Cloud storage root: probe the canonical object key via media_service instead of local Path.
+                candidate_uri = f"{self.settings.STORAGE_ROOT_URI.rstrip('/')}/{sop_uid}.dcm"
+                try:
+                    if media_service.exists_sync(candidate_uri):
+                        return {
+                            "sop_instance_uid": sop_uid,
+                            "study_instance_uid": study_uid,
+                            "series_instance_uid": series_uid,
+                            "storage_uri": candidate_uri,
+                            "cached_representations": [],
+                        }
+                except Exception as err:
+                    logger.warning("wado_cloud_fallback_exists_failed", uri=candidate_uri, error=str(err))
+                return None
+
             dcm_file = storage_path / f"{sop_uid}.dcm"
             if dcm_file.exists():
                 return {
