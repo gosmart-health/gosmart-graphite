@@ -347,10 +347,22 @@ class MediaService:
             if aws_region and "region_name" not in client_kwargs:
                 client_kwargs["region_name"] = aws_region
             if aws_endpoint:
+                # Strip trailing slashes so SigV4 canonical paths match S3-compatible endpoints (e.g. Cloudflare R2)
+                clean_endpoint = aws_endpoint.rstrip("/")
                 if "endpoint_url" not in options:
-                    options["endpoint_url"] = aws_endpoint
+                    options["endpoint_url"] = clean_endpoint
                 if "endpoint_url" not in client_kwargs:
-                    client_kwargs["endpoint_url"] = aws_endpoint
+                    client_kwargs["endpoint_url"] = clean_endpoint
+                # botocore >= 1.36 defaults to sending CRC32 checksum headers ("when_supported"),
+                # which causes SignatureDoesNotMatch on Cloudflare R2 and some S3-compatible stores.
+                config_kwargs = dict(options.get("config_kwargs") or {})
+                config_kwargs.setdefault("signature_version", "s3v4")
+                config_kwargs.setdefault("request_checksum_calculation", "when_required")
+                config_kwargs.setdefault("response_checksum_validation", "when_required")
+                s3_cfg = dict(config_kwargs.get("s3") or {})
+                s3_cfg.setdefault("addressing_style", "path")
+                config_kwargs["s3"] = s3_cfg
+                options["config_kwargs"] = config_kwargs
             if client_kwargs:
                 options["client_kwargs"] = client_kwargs
 
