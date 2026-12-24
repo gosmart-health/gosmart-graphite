@@ -1113,6 +1113,9 @@ class GraphService:
         """
         records = await self.client.execute_query(query, {"node_id": node_id, "acted_by": acted_by})
         if records:
+            from gosmart_graphite.service.fhir_service import invalidate_encounter_context_cache
+
+            invalidate_encounter_context_cache()
             return records[0].get("n", records[0])
         return None
 
@@ -1157,7 +1160,12 @@ class GraphService:
             data = record.data()
             return data.get("r_pos", data)
 
-        return await self.client.execute_write_tx(_restore_tx)
+        result = await self.client.execute_write_tx(_restore_tx)
+        if result:
+            from gosmart_graphite.service.fhir_service import invalidate_encounter_context_cache
+
+            invalidate_encounter_context_cache()
+        return result
 
     async def save_audit_log(self, node: AuditNode) -> Dict[str, Any]:
         """Asynchronously persist a standalone auditable AuditNode in Neo4j."""
@@ -1820,6 +1828,9 @@ class GraphService:
         """
         records = await self.client.execute_query(query, {"node_id": node_id, "acted_by": acted_by})
         if records:
+            from gosmart_graphite.service.fhir_service import invalidate_encounter_context_cache
+
+            invalidate_encounter_context_cache()
             return records[0].get("n", records[0])
         return None
 
@@ -1864,7 +1875,12 @@ class GraphService:
             data = record.data()
             return data.get("r_not", data)
 
-        return await self.client.execute_write_tx(_swap_tx)
+        result = await self.client.execute_write_tx(_swap_tx)
+        if result:
+            from gosmart_graphite.service.fhir_service import invalidate_encounter_context_cache
+
+            invalidate_encounter_context_cache()
+        return result
 
 
 graph_service = GraphService()

@@ -58,12 +58,16 @@ class FhirActor(pykka.ThreadingActor):
         self,
         group_id: Optional[str] = None,
         test_id: Optional[str] = None,
-    ) -> FhirService:
-        """Resolve a FhirService using group-scoped FHIRConfiguration, falling back to global FHIR_BASE_URL."""
+    ) -> tuple[FhirService, Optional[str]]:
+        """Resolve a FhirService and accession_system using group-scoped FHIRConfiguration."""
+        from gosmart_graphite.core.config import get_settings
+
+        default_acc_sys = (get_settings().FHIR_ACCESSION_SYSTEM or "").strip() or None
         if self._fhir_service is not None:
-            return self._fhir_service
+            return self._fhir_service, default_acc_sys
 
         base_url: Optional[str] = None
+        accession_system: Optional[str] = default_acc_sys
         try:
             from gosmart_graphite.service.fhir_config_service import fhir_config_service
 
@@ -71,13 +75,16 @@ class FhirActor(pykka.ThreadingActor):
                 group_id=group_id,
                 test_id=test_id,
             )
-            if cfg and cfg.url and cfg.url.strip():
-                base_url = cfg.url.strip()
-                logger.debug(
-                    "fhir_actor_resolved_group_config",
-                    group_id=group_id,
-                    fhir_url=base_url,
-                )
+            if cfg:
+                if cfg.url and cfg.url.strip():
+                    base_url = cfg.url.strip()
+                    logger.debug(
+                        "fhir_actor_resolved_group_config",
+                        group_id=group_id,
+                        fhir_url=base_url,
+                    )
+                if cfg.accession_system and cfg.accession_system.strip():
+                    accession_system = cfg.accession_system.strip()
         except Exception as cfg_err:
             logger.warning(
                 "fhir_actor_group_config_resolve_failed",
@@ -86,8 +93,8 @@ class FhirActor(pykka.ThreadingActor):
             )
 
         if base_url:
-            return FhirService(fetcher=FHIRBatchFetcher(base_url=base_url))
-        return FhirService()
+            return FhirService(fetcher=FHIRBatchFetcher(base_url=base_url)), accession_system
+        return FhirService(), accession_system
 
     async def register_graph(
         self,
@@ -324,9 +331,15 @@ class FhirActor(pykka.ThreadingActor):
 
         upsert_result: Optional[Dict[str, Any]] = None
         if study_uid and self._loop:
-            fhir = self._resolve_fhir_service(group_id=group_id, test_id=test_id)
+            fhir, accession_system = self._resolve_fhir_service(group_id=group_id, test_id=test_id)
             try:
-                resources = self._loop.run_until_complete(fhir.fetch_relevant_resources_of_study(study_uid))
+                resources = self._loop.run_until_complete(
+                    fhir.fetch_relevant_resources_of_study(
+                        study_uid,
+                        accession_number=accession_number or None,
+                        accession_system=accession_system,
+                    )
+                )
                 if self._has_resources(resources):
                     logger.info(
                         f"Got the FHIR resources for Study: {study_uid}",
@@ -363,6 +376,13 @@ class FhirActor(pykka.ThreadingActor):
                             test_id=test_id,
                             acted_by=acted_by,
                         )
+                        upserted_encounter_ids = [
+                            node["id"]
+                            for node in upsert_result.get("nodes", [])
+                            if isinstance(node, dict) and node.get("label") == "Encounter" and node.get("id")
+                        ]
+                        if upserted_encounter_ids:
+                            fhir.invalidate_encounter_cache(upserted_encounter_ids)
                         logger.info(
                             "fhir_graph_registered",
                             study_uid=study_uid,

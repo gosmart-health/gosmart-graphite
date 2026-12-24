@@ -26,7 +26,14 @@ to hold the **PLATFORM_ADMIN** role (marked :material-shield-lock: **admin**).
 | `get_patient_graph` | Retrieve the full hierarchy `Patient → Studies → Series → Instances` for a patient. | `patient_id`, `include_tests` |
 | `soft_delete_relationship` | Atomically soft-delete a relationship (clones properties to `NOT_<rel_type>`). | `start_node_id`, `end_node_id`, `rel_type` |
 | `restore_relationship` | Atomically restore a soft-deleted relationship back to `<rel_type>`. | `start_node_id`, `end_node_id`, `rel_type` |
-| `execute_cypher` | Execute a custom Cypher query against the graph database. | `query`, `parameters_json` |
+| `execute_cypher` :material-shield-lock: **admin** | Execute a custom Cypher query against the graph database (requires `PLATFORM_ADMIN` / `Admin`). Do not use for FHIR encounter/order lookups; use the FHIR tools below instead. | `query`, `parameters_json` |
+
+## FHIR Clinical Context
+
+| Tool | Purpose | Key parameters |
+|:-----|:--------|:---------------|
+| `locate_imaging_order` | Locate FHIR `ServiceRequest` (ImagingOrder) and `ImagingStudy` nodes encapsulated under their owning `Encounter`(s). Set `include_context=true` to return full clinical context in a single call. Returns a hard error when neither is found, prompting FHIR ingestion. | `study_instance_uid`, `accession_number`, `series_instance_uid`, `sop_instance_uid`, `patient_id`, `include_context`, `resource_types`, `include_tests`, `test_id`, `bypass_cache` |
+| `get_encounter_clinical_context` | Return aggregated, 5-minute-cached clinical context for a Neo4j `Encounter.id` (`Patient`, `Condition`, `Observation`, `Procedure`, `ImagingStudy`, `ServiceRequest`, `DiagnosticReport`, `Location`, `Organization`, `Practitioner`) with short `(SYSTEM:CODE)` annotations, ISO 8601 dates, `html_content` for HTML reports, and metadata-only indications for binary/PDF attachments. | `encounter_id`, `resource_types`, `include_tests`, `test_id`, `bypass_cache` |
 
 ## System & DICOM Configurations
 

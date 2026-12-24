@@ -139,6 +139,16 @@ class Settings(BaseSettings):
         default="urn:oid:2.16.840.1.113883.4.3.25",
         description="System for the Patient ID/ MRN",
     )
+    FHIR_CONTEXT_CACHE_TTL_SEC: int = Field(
+        default=300,
+        ge=0,
+        description="TTL in seconds for the in-memory Encounter clinical context cache (0 disables caching)",
+    )
+    FHIR_CONTEXT_CACHE_MAX_SIZE: int = Field(
+        default=256,
+        ge=1,
+        description="Maximum number of Encounter clinical contexts retained in the in-memory TTL cache",
+    )
 
     # Dynamic LLM Configuration Security Settings
     LLM_CONFIG_ENCRYPTION_KEY: Optional[SecretStr] = Field(
