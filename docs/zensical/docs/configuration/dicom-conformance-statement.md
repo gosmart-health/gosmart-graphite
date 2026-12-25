@@ -4,19 +4,19 @@
 |:------|:------|
 | **Document Title** | DICOM Conformance Statement for Gosmart.Health GRAPHITE (DICOM Graph Server & VNA) |
 | **Software Name** | `gosmart-graphite` |
-| **Software Release** | Version 0.1.0 |
-| **Document Release Date** | 2026-09-25 |
+| **Software Release** | Version 0.1.4 |
+| **Document Release Date** | 2026-12-25 |
 | **Standard Compliance** | NEMA PS 3.1 – PS 3.22 (DICOM Standard 2024c / 2025) |
 | **Document Identifier** | `DCS-GSGS-001` |
 
 !!! important "Product Classification & Intended Use"
-    **Gosmart.Health GRAPHITE** (`gosmart-graphite`) is a graph-native **Vendor Neutral Archive (VNA)** and medical imaging knowledge engine. It provides standard DICOM Upper Layer network communication (DIMSE), DICOMweb (`STOW-RS`, `WADO-RS`, `QIDO-RS`), graph-topological persistence (Neo4j), Pykka actor-based asynchronous processing, and headless control via CLI and [Model Context Protocol (MCP)](../mcp/index.md) tool interfaces.
+    **Gosmart.Health GRAPHITE** (`gosmart-graphite`) is a graph-native **Vendor Neutral Archive (VNA)** and medical imaging knowledge engine. It provides standard DICOM Upper Layer network communication (DIMSE), DICOMweb (`QIDO-RS`, `WADO-RS`, `WADO-URI`, `STOW-RS`), graph-topological persistence (Neo4j), Pykka actor-based asynchronous processing, and headless control via CLI and [Model Context Protocol (MCP)](../mcp/index.md) tool interfaces.
 
-    It is intended to function as an enterprise medical image archive and research platform supporting **C-STORE**, **C-FIND**, **C-GET**, **C-MOVE**, and **C-ECHO** network transactions with zero dependency on client web UIs.
+    It is intended to function as an enterprise medical image archive and research platform supporting **C-STORE**, **C-FIND**, **C-GET**, **C-MOVE**, and **C-ECHO** network transactions as well as **PS 3.18 DICOMweb** RESTful services with zero dependency on client web UIs.
 
 ## 1. Conformance Statement Overview
 
-Gosmart.Health GRAPHITE provides standard DICOM Part 10 file storage, hierarchical metadata indexing into a Neo4j property graph, and DICOM Upper Layer (DIMSE) network communication over TCP/IP as both a Service Class Provider (SCP) and Service Class User (SCU).
+Gosmart.Health GRAPHITE provides standard DICOM Part 10 file storage, hierarchical metadata indexing into a Neo4j property graph, DICOM Upper Layer (DIMSE) network communication over TCP/IP as both a Service Class Provider (SCP) and Service Class User (SCU), and DICOMweb (PS 3.18) Origin-Server RESTful services (`QIDO-RS`, `WADO-RS`, `WADO-URI`, and `STOW-RS`).
 
 ### 1.1 Network Services Supported
 
@@ -92,6 +92,7 @@ graph LR
     RemoteSCU -->|C-FIND RQ| VNA
     RemoteSCU -->|C-GET RQ| VNA
     RemoteSCU -->|C-MOVE RQ| VNA
+    WebClient["DICOMweb Client<br/>Viewer / EHR / API"] -->|HTTP/HTTPS<br/>QIDO-RS / WADO-RS / WADO-URI / STOW-RS| VNA
     VNA -->|C-STORE Sub-Ops| DestinationAE["Destination DICOM AE<br/>Viewing Station / Archive"]
     VNA -->|Persist Raw Part-10 .dcm| Storage["Disk / Object Storage<br/>STORAGE_ROOT_URI"]
     VNA -->|Index Nodes & Relations| GraphDB[("Neo4j Knowledge Graph<br/>Patient -> Study -> Series -> Instance")]
@@ -180,13 +181,132 @@ The following attributes are indexed in the Neo4j Knowledge Graph and supported 
 | `(0008,0018)` | SOP Instance UID | Single Value, List of UIDs | Yes |
 | `(0020,0013)` | Instance Number | Single Value | Yes |
 
-## 4. Communication Profiles
+## 4. DICOMweb Services Conformance (NEMA PS 3.18)
+
+Gosmart.Health GRAPHITE acts as a **DICOMweb Origin-Server** under the base HTTP/HTTPS path `/dicomweb`. All DICOMweb endpoints are powered by the Neo4j Knowledge Graph and `STORAGE_ROOT_URI` (local or cloud object storage).
+
+### 4.1 DICOMweb Service Summary
+
+| Service | PS 3.18 Reference | Role | Primary Media Types |
+|:---|:---|:---:|:---|
+| **QIDO-RS** (Search) | PS 3.18 §10.6 | Origin-Server | `application/dicom+json` |
+| **WADO-RS** (Retrieve — Part-10 & Rendered) | PS 3.18 §10.4 | Origin-Server | `application/dicom`, `multipart/related; type="application/dicom"`, `image/jpeg`, `multipart/related; type="image/jpeg"` |
+| **WADO-URI** (Legacy Retrieve) | PS 3.18 §9 | Origin-Server | `application/dicom`, `image/jpeg` |
+| **STOW-RS** (Store) | PS 3.18 §10.5 | Origin-Server | Request: `application/dicom`, `multipart/related; type="application/dicom"`; Response: `application/dicom+json` |
+
+### 4.2 QIDO-RS (Search Transaction)
+
+QIDO-RS queries execute against indexed Neo4j graph properties and return `application/dicom+json` arrays (HTTP `200`).
+
+#### 4.2.1 Supported Endpoints
+
+| Resource Level | HTTP Method & Path |
+|:---|:---|
+| Studies | `GET /dicomweb/studies` |
+| Series (all or scoped to Study) | `GET /dicomweb/series`, `GET /dicomweb/studies/{study_uid}/series` |
+| Instances (all or scoped to Series) | `GET /dicomweb/instances`, `GET /dicomweb/studies/{study_uid}/series/{series_uid}/instances` |
+
+#### 4.2.2 Supported Query Parameters
+
+| Query Parameter | Level(s) | Description |
+|:---|:---|:---|
+| `PatientID` | Studies | Filter by Patient ID `(0010,0020)` |
+| `PatientName` | Studies | Filter by Patient's Name `(0010,0010)` |
+| `StudyInstanceUID` | Studies | Filter by Study Instance UID `(0020,000D)` |
+| `StudyDate` | Studies | Filter by Study Date `(0008,0020)` |
+| `AccessionNumber` | Studies | Filter by Accession Number `(0008,0050)` |
+| `SeriesInstanceUID` | Series | Filter by Series Instance UID `(0020,000E)` |
+| `Modality` | Series | Filter by Modality `(0008,0060)` |
+| `SOPInstanceUID` | Instances | Filter by SOP Instance UID `(0008,0018)` |
+| `limit` | Studies, Series, Instances | Maximum results returned (`1`–`1000`, default `100`) |
+
+#### 4.2.3 Returned DICOM JSON Attributes
+
+| Level | Tag | VR | Attribute Name |
+|:---|:---|:---:|:---|
+| **Study** | `(0010,0010)` | `PN` | Patient's Name |
+| **Study** | `(0010,0020)` | `LO` | Patient ID |
+| **Study** | `(0010,0030)` | `DA` | Patient's Birth Date |
+| **Study** | `(0010,0040)` | `CS` | Patient's Sex |
+| **Study** | `(0020,000D)` | `UI` | Study Instance UID |
+| **Study** | `(0008,0020)` | `DA` | Study Date |
+| **Study** | `(0008,0030)` | `TM` | Study Time |
+| **Study** | `(0008,1030)` | `LO` | Study Description |
+| **Study** | `(0008,0050)` | `SH` | Accession Number |
+| **Study** | `(0008,0061)` | `CS` | Modalities in Study |
+| **Study** | `(0020,1206)` | `IS` | Number of Study Related Series |
+| **Study** | `(0020,1208)` | `IS` | Number of Study Related Instances |
+| **Series** | `(0020,000D)` | `UI` | Study Instance UID |
+| **Series** | `(0020,000E)` | `UI` | Series Instance UID |
+| **Series** | `(0008,0060)` | `CS` | Modality |
+| **Series** | `(0008,103E)` | `LO` | Series Description |
+| **Series** | `(0018,0015)` | `CS` | Body Part Examined |
+| **Series** | `(0020,0011)` | `IS` | Series Number |
+| **Series** | `(0020,1209)` | `IS` | Number of Series Related Instances |
+| **Instance** | `(0020,000D)` | `UI` | Study Instance UID |
+| **Instance** | `(0020,000E)` | `UI` | Series Instance UID |
+| **Instance** | `(0008,0018)` | `UI` | SOP Instance UID |
+| **Instance** | `(0008,0016)` | `UI` | SOP Class UID |
+| **Instance** | `(0020,0013)` | `IS` | Instance Number |
+
+### 4.3 WADO-RS (Retrieve Transaction)
+
+#### 4.3.1 DICOM Part-10 Retrieval
+
+| HTTP Method & Path | Response Media Type | Notes |
+|:---|:---|:---|
+| `GET /dicomweb/studies/{study_uid}` | `multipart/related; type="application/dicom"` | All SOP Instances in the Study |
+| `GET /dicomweb/studies/{study_uid}/series/{series_uid}` | `multipart/related; type="application/dicom"` | All SOP Instances in the Series |
+| `GET /dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}` | `application/dicom` (or `image/jpeg`) | Supports `Accept: ...; transfer-syntax=<uid\|*>` negotiation with on-demand transcoding and `:HAS_REPRESENTATION` graph caching. When `Accept` includes `image/jpeg` without `application/dicom`, returns a cached rendered JPEG. |
+
+#### 4.3.2 Rendered Retrieval (`/rendered`)
+
+| HTTP Method & Path | Response Media Type | Notes |
+|:---|:---|:---|
+| `GET /dicomweb/studies/{study_uid}/rendered` | `multipart/related; type="image/jpeg"` | Rendered JPEG for every renderable instance in the Study |
+| `GET /dicomweb/studies/{study_uid}/series/{series_uid}/rendered` | `multipart/related; type="image/jpeg"` | Rendered JPEG for every renderable instance in the Series |
+| `GET /dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/rendered` | `image/jpeg` | Rendered JPEG for a single instance (default `frame=1`) |
+| `GET /dicomweb/studies/{study_uid}/series/{series_uid}/instances/{sop_uid}/frames/{frame_list}/rendered` | `image/jpeg` or `multipart/related; type="image/jpeg"` | 1-based comma-separated `frame_list`. Single frame without `Accept: multipart/related` returns `image/jpeg`; otherwise returns `multipart/related; type="image/jpeg"`. |
+
+**Supported Rendered Query Parameters:**
+
+| Parameter | Format / Range | Description |
+|:---|:---|:---|
+| `quality` | integer `1`–`100` | JPEG encoding quality |
+| `rows` | integer `>= 1` | Target output height in pixels |
+| `columns` | integer `>= 1` | Target output width in pixels |
+| `viewport` | `vw,vh` | PS 3.18 viewport dimensions (width, height) |
+| `window` | `center,width[,shape]` | VOI LUT window center, width, and optional shape (e.g., `LINEAR`, `SIGMOID`) |
+| `frame` | integer `>= 1` | 1-based frame index for `/instances/{sop_uid}/rendered` (default `1`) |
+
+!!! note "Unsupported WADO-RS Sub-Resources"
+    `/metadata`, `/bulkdata`, `/thumbnail`, and raw uncompressed `/frames/{frame_list}` (non-rendered pixel data) sub-resources are not currently exposed.
+
+### 4.4 WADO-URI (Legacy Retrieve — PS 3.18 §9)
+
+| HTTP Method & Path | Required Parameters | Optional Parameters | Response Media Type |
+|:---|:---|:---|:---|
+| `GET /dicomweb/wado` | `requestType=WADO`, `studyUID`, `seriesUID`, `objectUID` | `contentType` (`application/dicom` default or `image/jpeg`), `frameNumber` (`>= 1`, default `1`), `imageQuality` (`1`–`100`), `rows`, `columns`, `windowCenter`, `windowWidth` | `application/dicom` or `image/jpeg` |
+
+### 4.5 STOW-RS (Store Transaction — PS 3.18 §10.5)
+
+- **Endpoint**: `POST /dicomweb/studies`
+- **Accepted Request `Content-Type`**: `application/dicom` (single Part-10 binary) and `multipart/related; type="application/dicom"`.
+- **Behavior**: Persists raw Part-10 payloads unconditionally to `STORAGE_ROOT_URI` and dispatches asynchronous `DicomIngestionActor` indexing scoped to the caller's active group context (falling back to primary group affiliation or the catch-all group).
+- **Response**: `application/dicom+json` containing `00081199` (Referenced SOP Sequence) for stored instances and/or `00081198` (Failed SOP Sequence with Failure Reason `00081197`) for failed instances. Returns HTTP `200` if at least one instance is stored, or HTTP `400` otherwise.
+
+### 4.6 Security, ReBAC & Audit Logging
+
+- All `/dicomweb/*` endpoints require authenticated callers (`get_current_user`) and enforce group-scoped Relationship-Based Access Control (ReBAC) via `get_current_group_context` / `resolve_accessible_group_ids`.
+- All QIDO-RS, WADO-RS, WADO-URI, and STOW-RS transactions emit structured `AuditLog` entries (`AuditAction.DICOMWEB_*`).
+
+## 5. Communication Profiles
 
 - **TCP/IP Stack**: Native Python standard library socket stack with `pynetdicom` 3.0.4+ Upper Layer protocol framing over IPv4 and IPv6.
 - **Physical Media**: IEEE 802.3 (Ethernet) 10/100/1000/10000 Mbps.
 - **Security & TLS Profiles**: Supports TLS 1.3 encryption for DICOM Upper Layer associations in healthcare enterprise configurations (configurable per `DICOMConfiguration` node via `tls_enabled`, `tls_cert_path`, `tls_key_path`, `tls_ca_path`, and `tls_ciphers`).
 
-## 5. Configuration
+## 6. Configuration
 
 Process-level defaults are configured through environment variables (`GOSMART_GS_*`) or `.env` — see [Environment Variables](environment-variables.md#dicom-network) for the full reference, and [DICOM Configurations](dicom-configurations.md) for runtime graph-resident AE settings (note that the local development starter template `devop-scripts/dicom_config.template.json` uses `GOSMART_GS` as an example AE Title):
 
