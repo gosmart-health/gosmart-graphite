@@ -26,6 +26,8 @@ Every value can also be overridden per-environment without editing `.env`.
 | `GOSMART_GS_FHIR_POLL_SEC` | `120` | FHIR polling interval (seconds) for `DiagnosticReport` resources |
 | `GOSMART_GS_FHIR_ACCESSION_SYSTEM` | *(empty)* | Identifier system URI for Accession Number |
 | `GOSMART_GS_FHIR_PATIENT_ID_SYSTEM` | `urn:oid:2.16.840.1.113883.4.3.25` | Identifier system URI for Patient ID / MRN |
+| `GOSMART_GS_FHIR_CONTEXT_CACHE_TTL_SEC` | `300` | TTL in seconds for the in-memory Encounter clinical context cache (`0` disables caching) |
+| `GOSMART_GS_FHIR_CONTEXT_CACHE_MAX_SIZE` | `256` | Maximum number of Encounter clinical contexts retained in the in-memory TTL cache |
 
 ## LLM Configuration Security
 

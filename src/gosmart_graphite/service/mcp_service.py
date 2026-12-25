@@ -30,6 +30,7 @@ from gosmart_graphite.service.dicom_dump_service import (
     get_instance_dicom_dump_markdown,
 )
 from gosmart_graphite.service.dicom_service import dicom_service
+from gosmart_graphite.service.fhir_service import ServiceRequestNotFoundError, fhir_service
 from gosmart_graphite.service.graph_service import graph_service
 from gosmart_graphite.service.llm_config_service import llm_config_service
 from gosmart_graphite.service.pynetdicom_service import pynetdicom_service
@@ -390,8 +391,104 @@ async def restore_relationship(
 
 
 @mcp.tool()
+async def locate_imaging_order(
+    study_instance_uid: Optional[str] = None,
+    accession_number: Optional[str] = None,
+    series_instance_uid: Optional[str] = None,
+    sop_instance_uid: Optional[str] = None,
+    patient_id: Optional[str] = None,
+    include_context: bool = False,
+    resource_types: Optional[List[str]] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    bypass_cache: bool = False,
+) -> Dict[str, Any]:
+    """Locate FHIR ServiceRequest (ImagingOrder) and ImagingStudy nodes encapsulated under Encounter(s).
+
+    Accepts any DICOM identifier (study_instance_uid, accession_number, series_instance_uid,
+    sop_instance_uid) or patient_id. Every returned resource carries its Neo4j id and FHIR
+    URI fragment (fhir_ref, e.g. 'ServiceRequest/sr-1', 'Encounter/enc-1').
+    Set include_context=True to return the full cached Encounter clinical context in one call
+    (short '(SYSTEM:CODE)' annotations, ISO 8601 dates, HTML reports returned, binary PDFs indicated only).
+    Raises a hard error when no ServiceRequest or ImagingStudy is found, prompting FHIR ingestion.
+    ALWAYS use this tool instead of execute_cypher for imaging-order and patient-order lookups.
+    """
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    acted_by = get_current_mcp_acted_by(fallback="mcp_agent")
+    try:
+        result = await fhir_service.locate_service_requests(
+            study_instance_uid=study_instance_uid,
+            accession_number=accession_number,
+            series_instance_uid=series_instance_uid,
+            sop_instance_uid=sop_instance_uid,
+            patient_id=patient_id,
+            include_context=include_context,
+            resource_types=resource_types,
+            accessible_group_ids=accessible_group_ids,
+            include_tests=include_tests,
+            test_id=test_id,
+            bypass_cache=bypass_cache,
+            actor_id=acted_by,
+            actor=acted_by,
+        )
+    except (ValueError, ServiceRequestNotFoundError) as exc:
+        raise ToolError(str(exc)) from exc
+    return result.model_dump(mode="json")
+
+
+@mcp.tool()
+async def get_encounter_clinical_context(
+    encounter_id: str,
+    resource_types: Optional[List[str]] = None,
+    include_tests: bool = False,
+    test_id: Optional[str] = None,
+    bypass_cache: bool = False,
+) -> Dict[str, Any]:
+    """Retrieve aggregated, human-readable FHIR clinical context around a Neo4j Encounter id.
+
+    Returns Encounter, Patient, direct-Encounter Condition, Observation, Procedure,
+    ImagingStudy, ServiceRequest, and DiagnosticReport nodes plus referenced Location,
+    Organization, and Practitioner nodes. Uses short '(SYSTEM:CODE)' annotations (no long URLs)
+    and ISO 8601 dates; decodes plain-text DiagnosticReport findings/conclusions, returns
+    text/html attachments as server-sanitized html_content (clients must still treat it as
+    untrusted HTML, e.g. sandboxed iframe or DOMPurify), and indicates PDF/binary/other
+    attachments without decoding them. Backed by a 5-minute TTL cache so follow-up calls
+    (e.g. 'Give me the conditions', 'Show me the report', 'Give me lab results') with
+    resource_types filtering reuse the cached Encounter subgraph without re-querying Neo4j.
+    ALWAYS use this tool instead of execute_cypher for clinical FHIR encounter lookups.
+    """
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    acted_by = get_current_mcp_acted_by(fallback="mcp_agent")
+    try:
+        context = await fhir_service.get_encounter_clinical_context(
+            encounter_id=encounter_id,
+            resource_types=resource_types,
+            accessible_group_ids=accessible_group_ids,
+            include_tests=include_tests,
+            test_id=test_id,
+            bypass_cache=bypass_cache,
+            actor_id=acted_by,
+            actor=acted_by,
+        )
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
+    if context is None:
+        raise ToolError(f"Encounter '{encounter_id}' not found or not accessible")
+    return context.model_dump(mode="json")
+
+
+@mcp.tool()
 async def execute_cypher(query: str, parameters_json: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Execute a custom Cypher query against the Neo4j DICOM graph database."""
+    """Execute a custom Cypher query against the Neo4j graph database (PLATFORM_ADMIN / Admin only).
+
+    Do NOT use this tool for clinical FHIR encounter context, conditions, observations,
+    procedures, diagnostic reports, or imaging-order lookups; use locate_imaging_order
+    and get_encounter_clinical_context instead.
+    """
+    try:
+        check_mcp_admin_role()
+    except PermissionError as exc:
+        raise ToolError(str(exc)) from exc
     params = json.loads(parameters_json) if parameters_json else {}
     records = await graph_service.execute_custom_query(query, params)
     logger.info("mcp_cypher_executed", query=query, record_count=len(records))

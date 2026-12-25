@@ -46,7 +46,8 @@ jobs:
       - name: Run Package Security Vulnerability Audit
         run: |
           uv export --frozen --no-hashes --no-emit-project --no-emit-package gosmart-clinical-nlu -o requirements-audit.txt
-          uv run pip-audit -r requirements-audit.txt --no-deps --disable-pip
+          # Temporarily ignore CVE-2026-137940 (PIL.ImageMath, unused in src/) until pillow>=13.1.0 is published on PyPI
+          uv run pip-audit -r requirements-audit.txt --no-deps --disable-pip --ignore-vuln CVE-2026-137940
           rm -f requirements-audit.txt
 
       - name: Generate and Validate CycloneDX SBOM

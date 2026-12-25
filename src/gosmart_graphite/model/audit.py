@@ -53,6 +53,10 @@ class AuditAction(str, Enum):
     FHIR_CONFIGURATION_CREATED = "FHIR Configuration Created"
     FHIR_CONFIGURATION_ASSIGNED = "FHIR Configuration Associated with Group"
 
+    # FHIR Query Actions
+    FHIR_ENCOUNTER_CONTEXT_ACCESSED = "FHIR Encounter Clinical Context Accessed"
+    FHIR_SERVICE_REQUEST_LOCATED = "FHIR ServiceRequest Located"
+
     # LLM Configuration Actions
     LLM_CONFIGURATION_CREATED = "LLM Configuration Created"
     LLM_CONFIGURATION_CHANGED = "LLM Configuration Changed"

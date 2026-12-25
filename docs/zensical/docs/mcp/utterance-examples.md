@@ -23,8 +23,13 @@ resolves them to [MCP tools](tools.md).
 | "List 10 series." | `list_series` |
 | "List instances for study 1.2.3..." | `list_instances` |
 | "Show me everything about patient PT-001." | `get_patient_graph` |
+| "Find the imaging order for study 1.2.3..." | `locate_imaging_order` |
+| "Summarize the patient context surrounding study 1.2.3..." | `locate_imaging_order` (`include_context=true`) |
+| "Give me the conditions for encounter `<neo4j_id>`." | `get_encounter_clinical_context` (`resource_types=["Condition"]`) |
+| "Show me the report for encounter `<neo4j_id>`." | `get_encounter_clinical_context` (`resource_types=["DiagnosticReport"]`) |
+| "Give me lab results for encounter `<neo4j_id>`." | `get_encounter_clinical_context` (`resource_types=["Observation"]`) |
 | "Undo that relationship deletion." | `restore_relationship` |
-| "Run this Cypher query: ...". | `execute_cypher` |
+| "Run this Cypher query: ...". | `execute_cypher` *(admin)* |
 | "What system is this?" | `get_system_info` |
 | "Set up a new SCP for the CT scanner." | `create_dicom_configuration` *(admin)* |
 | "Which embedding model is configured?" | `list_llm_configurations` |
@@ -98,6 +103,31 @@ resolves them to [MCP tools](tools.md).
 ```text
 "Show me the full imaging graph for patient PT-DEMO-001."
 → get_patient_graph(patient_id="PT-DEMO-001")
+```
+
+```text
+"Find the imaging order for study 1.2.840.99999999.34264206.1037082020670."
+→ locate_imaging_order(study_instance_uid="1.2.840.99999999.34264206.1037082020670")
+```
+
+```text
+"Find the imaging order and summarize patient context for patient PT-DEMO-001."
+→ locate_imaging_order(patient_id="PT-DEMO-001", include_context=True)
+```
+
+```text
+"Give me the conditions for encounter <encounter_neo4j_id>."
+→ get_encounter_clinical_context(encounter_id="<encounter_neo4j_id>", resource_types=["Condition"])
+```
+
+```text
+"Show me the report for encounter <encounter_neo4j_id>."
+→ get_encounter_clinical_context(encounter_id="<encounter_neo4j_id>", resource_types=["DiagnosticReport"])
+```
+
+```text
+"Give me lab results for encounter <encounter_neo4j_id>."
+→ get_encounter_clinical_context(encounter_id="<encounter_neo4j_id>", resource_types=["Observation"])
 ```
 
 ```text
