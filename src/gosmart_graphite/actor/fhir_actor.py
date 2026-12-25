@@ -376,13 +376,6 @@ class FhirActor(pykka.ThreadingActor):
                             test_id=test_id,
                             acted_by=acted_by,
                         )
-                        upserted_encounter_ids = [
-                            node["id"]
-                            for node in upsert_result.get("nodes", [])
-                            if isinstance(node, dict) and node.get("label") == "Encounter" and node.get("id")
-                        ]
-                        if upserted_encounter_ids:
-                            fhir.invalidate_encounter_cache(upserted_encounter_ids)
                         logger.info(
                             "fhir_graph_registered",
                             study_uid=study_uid,

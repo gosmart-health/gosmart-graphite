@@ -242,13 +242,15 @@ async def test_encounter_context_and_locator_end_to_end():
     ctx_hit = await svc.get_encounter_clinical_context(enc_node_id, accessible_group_ids=[grp_a.id], test_id=test_id)
     assert ctx_hit is not None and ctx_hit.cache_hit is True
 
-    # 4. Link Encounter explicitly to grp_a and verify strict ReBAC + cache invalidation
+    # 4. Link Encounter explicitly to grp_a and verify automatic cache invalidation + strict ReBAC
     await svc.link_encounter_to_group(enc_node_id, grp_a.id, test_id=test_id, acted_by="pytest")
-    svc.invalidate_encounter_cache([enc_node_id])
-    assert (
-        await svc.get_encounter_clinical_context(enc_node_id, accessible_group_ids=[grp_a.id], test_id=test_id)
-        is not None
+    ctx_after_link = await svc.get_encounter_clinical_context(
+        enc_node_id,
+        accessible_group_ids=[grp_a.id],
+        test_id=test_id,
     )
+    assert ctx_after_link is not None
+    assert ctx_after_link.cache_hit is False
     assert (
         await svc.get_encounter_clinical_context(enc_node_id, accessible_group_ids=[grp_b.id], test_id=test_id) is None
     )
@@ -286,3 +288,202 @@ async def test_encounter_context_and_locator_end_to_end():
     # 7. Missing study raises ServiceRequestNotFoundError
     with pytest.raises(ServiceRequestNotFoundError, match="FHIR ingestion"):
         await svc.locate_service_requests(study_instance_uid="1.2.840.99999999.missing", test_id=test_id)
+
+
+@pytest.mark.anyio
+async def test_locator_cross_tenant_isolation_and_upsert_invalidation_e2e():
+    """Verify cross-tenant locator isolation (same accession/patient) and direct upsert cache invalidation."""
+    if not await neo4j_client.verify_connectivity():
+        pytest.skip(f"Neo4j database is not reachable at {neo4j_client.settings.DB_CONNECTION_URI}")
+
+    test_id = "test_fhir_context_cross_tenant"
+    svc = FhirService()
+    invalidate_encounter_context_cache()
+
+    # Clear test-created data BEFORE running (per AGENTS.md §4)
+    await svc.cleanup_upserted_resources(test_id=test_id)
+    await graph_service.cleanup_test_data(test_id)
+
+    grp_a = GroupNode(name="CT Tenant A", code="FHIR_CT_A", test_id=test_id)
+    grp_b = GroupNode(name="CT Tenant B", code="FHIR_CT_B", test_id=test_id)
+    grp_c = GroupNode(name="CT Tenant C", code="FHIR_CT_C", test_id=test_id)
+    for grp in (grp_a, grp_b, grp_c):
+        await neo4j_client.execute_query(
+            """
+            MERGE (g:Group {id: $id})
+            SET g.name = $name, g.code = $code, g.is_active = true, g.test_id = $test_id, g.Action = 'CREATE'
+            """,
+            {"id": grp.id, "name": grp.name, "code": grp.code, "test_id": test_id},
+        )
+
+    shared_acc = "ACC-SHARED-31"
+    shared_mrn = "MRN-SHARED-31"
+    study_uid_a = "1.2.840.99999999.31.101"
+    study_uid_b = "1.2.840.99999999.31.102"
+
+    for study_uid, grp_id, pat_name in (
+        (study_uid_a, grp_a.id, "SHARED^ALICE"),
+        (study_uid_b, grp_b.id, "SHARED^BOB"),
+    ):
+        await graph_service.save_hierarchy(
+            DicomHierarchy(
+                patient=PatientModel(patient_id=shared_mrn, patient_name=pat_name),
+                study=StudyModel(study_instance_uid=study_uid, accession_number=shared_acc),
+                series=SeriesModel(series_instance_uid=f"{study_uid}.1", modality="CT"),
+                instance=InstanceModel(
+                    sop_instance_uid=f"{study_uid}.1.1",
+                    sop_class_uid="1.2.840.10008.5.1.4.1.1.2",
+                ),
+                test_id=test_id,
+                acted_by="pytest",
+                group_id=grp_id,
+            )
+        )
+
+    up_a = await svc.upsert_relevant_resources(
+        EncRelevantResources(
+            patient=Patient.model_validate(
+                {
+                    "resourceType": "Patient",
+                    "id": "pat-ct-a",
+                    "identifier": [{"system": "http://hosp.org/mrn", "value": shared_mrn}],
+                }
+            ),
+            encounter=Encounter.model_validate(
+                {
+                    "resourceType": "Encounter",
+                    "id": "enc-ct-a",
+                    "status": "finished",
+                    "class": {"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "AMB"},
+                    "subject": {"reference": "Patient/pat-ct-a"},
+                }
+            ),
+            serviceRequests=[
+                ServiceRequest.model_validate(
+                    {
+                        "resourceType": "ServiceRequest",
+                        "id": "sr-ct-a",
+                        "status": "active",
+                        "intent": "order",
+                        "identifier": [{"system": "http://hosp.org/acc", "value": shared_acc}],
+                        "subject": {"reference": "Patient/pat-ct-a"},
+                        "encounter": {"reference": "Encounter/enc-ct-a"},
+                    }
+                )
+            ],
+            imaging_studies=[
+                ImagingStudy.model_validate(
+                    {
+                        "resourceType": "ImagingStudy",
+                        "id": "is-ct-a",
+                        "status": "available",
+                        "identifier": [{"system": "urn:ietf:rfc:3986", "value": f"urn:oid:{study_uid_a}"}],
+                        "subject": {"reference": "Patient/pat-ct-a"},
+                        "encounter": {"reference": "Encounter/enc-ct-a"},
+                        "basedOn": [{"reference": "ServiceRequest/sr-ct-a"}],
+                    }
+                )
+            ],
+        ),
+        test_id=test_id,
+        acted_by="pytest",
+    )
+    enc_a_id = next(n["id"] for n in up_a["nodes"] if n["label"] == "Encounter")
+    await svc.link_encounter_to_group(enc_a_id, grp_a.id, test_id=test_id, acted_by="pytest")
+
+    # Tenant B: unlinked ServiceRequest (no Encounter) fulfilled ONLY by Study B + unowned accession-only ServiceRequest
+    # Inserted directly via Cypher so pre-existing accession-only cross-domain discovery does not cross-link tenants.
+    await neo4j_client.execute_query(
+        """
+        MATCH (sb:Study {study_instance_uid: $study_uid_b, test_id: $test_id})
+        CREATE (sr_b:ServiceRequest {
+            id: 'sr-ct-b-unlinked-node',
+            uid: 'fhir:test_fhir_context_cross_tenant:sr-ct-b-unlinked',
+            resource_id: 'sr-ct-b-unlinked',
+            status: 'active',
+            intent: 'order',
+            identifiers: ['|' + $shared_acc],
+            test_id: $test_id,
+            Action: 'CREATE'
+        })
+        CREATE (sr_u:ServiceRequest {
+            id: 'sr-ct-unowned-node',
+            uid: 'fhir:test_fhir_context_cross_tenant:sr-ct-unowned',
+            resource_id: 'sr-ct-unowned',
+            status: 'active',
+            intent: 'order',
+            identifiers: ['|' + $shared_acc],
+            test_id: $test_id,
+            Action: 'CREATE'
+        })
+        CREATE (is_b:ImagingStudy {
+            id: 'is-ct-b-unlinked-node',
+            uid: 'fhir:test_fhir_context_cross_tenant:is-ct-b-unlinked',
+            resource_id: 'is-ct-b-unlinked',
+            status: 'available',
+            studyUid: $study_uid_b,
+            test_id: $test_id,
+            Action: 'CREATE'
+        })
+        CREATE (sr_b)-[:FULFILLED_BY {id: 'rel-ct-b-fb', test_id: $test_id, Action: 'CREATE'}]->(sb)
+        CREATE (is_b)-[:REFERENCES_STUDY {id: 'rel-ct-b-rs', test_id: $test_id, Action: 'CREATE'}]->(sb)
+        CREATE (is_b)-[:BASED_ON {id: 'rel-ct-b-bo', test_id: $test_id, Action: 'CREATE'}]->(sr_b)
+        """,
+        {"test_id": test_id, "study_uid_b": study_uid_b, "shared_acc": shared_acc},
+    )
+
+    # Tenant A must only see Study A and Encounter A's SR/IS
+    located_a = await svc.locate_service_requests(
+        accession_number=shared_acc,
+        accessible_group_ids=[grp_a.id],
+        test_id=test_id,
+    )
+    assert [s.study_instance_uid for s in located_a.matched_studies] == [study_uid_a]
+    assert [e.encounter.id for e in located_a.encounters] == [enc_a_id]
+    assert located_a.unlinked_service_requests == []
+    assert located_a.unlinked_imaging_studies == []
+
+    # Tenant C must not see existence of Tenant A/B patient
+    with pytest.raises(ServiceRequestNotFoundError, match="No DICOM study/patient"):
+        await svc.locate_service_requests(
+            patient_id=shared_mrn,
+            accessible_group_ids=[grp_c.id],
+            test_id=test_id,
+        )
+
+    # Warm Encounter A cache, then directly upsert a new Condition linked to Encounter A -> must invalidate
+    warm = await svc.get_encounter_clinical_context(enc_a_id, accessible_group_ids=[grp_a.id], test_id=test_id)
+    assert warm is not None and warm.conditions == []
+    hit = await svc.get_encounter_clinical_context(enc_a_id, accessible_group_ids=[grp_a.id], test_id=test_id)
+    assert hit is not None and hit.cache_hit is True
+
+    await svc.upsert_relevant_resources(
+        EncRelevantResources(
+            encounter=Encounter.model_validate(
+                {
+                    "resourceType": "Encounter",
+                    "id": "enc-ct-a",
+                    "status": "finished",
+                    "class": {"system": "http://terminology.hl7.org/CodeSystem/v3-ActCode", "code": "AMB"},
+                    "subject": {"reference": "Patient/pat-ct-a"},
+                }
+            ),
+            conditions=[
+                Condition.model_validate(
+                    {
+                        "resourceType": "Condition",
+                        "id": "cond-ct-a-late",
+                        "code": {"text": "Late diagnosis"},
+                        "subject": {"reference": "Patient/pat-ct-a"},
+                        "encounter": {"reference": "Encounter/enc-ct-a"},
+                    }
+                )
+            ],
+        ),
+        test_id=test_id,
+        acted_by="pytest",
+    )
+    refreshed = await svc.get_encounter_clinical_context(enc_a_id, accessible_group_ids=[grp_a.id], test_id=test_id)
+    assert refreshed is not None
+    assert refreshed.cache_hit is False
+    assert [c.fhir_ref for c in refreshed.conditions] == ["Condition/cond-ct-a-late"]

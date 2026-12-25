@@ -434,7 +434,7 @@ async def test_encounter_context_projection_html_and_binary_attachments():
 
 
 @pytest.mark.anyio
-async def test_encounter_context_cache_hit_no_logging_and_rebac_enforced():
+async def test_encounter_context_cache_hit_audits_and_enforces_rebac():
     client = MagicMock()
     client.execute_query = AsyncMock(return_value=[_sample_encounter_row(owning_groups=["grp-a"])])
     svc = FhirService(client=client)
@@ -445,7 +445,7 @@ async def test_encounter_context_cache_hit_no_logging_and_rebac_enforced():
     assert first is not None and first.cache_hit is False
     assert client.execute_query.await_count == 1
 
-    # Cache hit sliced to Condition: NO Neo4j call, NO audit log, NO info log
+    # Cache hit sliced to Condition: NO Neo4j call, YES audit (cache_hit=True), NO info log
     with (
         patch("gosmart_graphite.service.fhir_service.record_audit") as mock_audit,
         patch("gosmart_graphite.service.fhir_service.logger") as mock_logger,
@@ -461,13 +461,28 @@ async def test_encounter_context_cache_hit_no_logging_and_rebac_enforced():
     assert len(second.conditions) == 1
     assert second.observations == []
     assert second.diagnostic_reports == []
-    mock_audit.assert_not_called()
+    mock_audit.assert_called_once()
+    assert mock_audit.call_args.kwargs["action"] == AuditAction.FHIR_ENCOUNTER_CONTEXT_ACCESSED
+    assert mock_audit.call_args.kwargs["status_code"] == 200
+    assert mock_audit.call_args.kwargs["details"]["cache_hit"] is True
+    assert mock_audit.call_args.kwargs["details"]["resource_types"] == ["Condition"]
     mock_logger.info.assert_not_called()
 
-    # Unauthorized group must be denied even on warm cache
-    denied = await svc.get_encounter_clinical_context("enc-uuid-1", accessible_group_ids=["grp-other"])
+    # Unauthorized group must be denied even on warm cache and emit 403 audit
+    with (
+        patch("gosmart_graphite.service.fhir_service.record_audit") as mock_audit_denied,
+        patch("gosmart_graphite.service.fhir_service.logger") as mock_logger_denied,
+    ):
+        denied = await svc.get_encounter_clinical_context("enc-uuid-1", accessible_group_ids=["grp-other"])
     assert denied is None
     assert client.execute_query.await_count == 1
+    mock_audit_denied.assert_called_once()
+    assert mock_audit_denied.call_args.kwargs["action"] == AuditAction.FHIR_ENCOUNTER_CONTEXT_ACCESSED
+    assert mock_audit_denied.call_args.kwargs["status_code"] == 403
+    assert mock_audit_denied.call_args.kwargs["severity"] == "WARNING"
+    assert mock_audit_denied.call_args.kwargs["details"]["cache_hit"] is True
+    assert mock_audit_denied.call_args.kwargs["details"]["authorized"] is False
+    mock_logger_denied.info.assert_not_called()
 
     # Explicit invalidation forces reload
     svc.invalidate_encounter_cache(["enc-uuid-1"])
@@ -529,7 +544,7 @@ async def test_locate_service_requests_multi_encounter_and_warnings():
     client.execute_query = AsyncMock(
         return_value=[
             {
-                "matched_dicom_patient_exists": True,
+                "matched_patients": [{"id": "pat-1", "group_ids": ["grp-a"]}],
                 "matched_studies": [
                     {
                         "id": "st-1",
@@ -537,6 +552,8 @@ async def test_locate_service_requests_multi_encounter_and_warnings():
                         "accession_number": "ACC-101",
                         "study_date": "20261030",
                         "study_description": "CT Chest",
+                        "study_group_ids": ["grp-a"],
+                        "patient_group_ids": ["grp-a"],
                     }
                 ],
                 "sr_hits": [
@@ -594,6 +611,302 @@ async def test_locate_service_requests_not_found_hard_error():
     with patch("gosmart_graphite.service.fhir_service.record_audit"):
         with pytest.raises(ServiceRequestNotFoundError, match="initiate a FHIR ingestion request"):
             await svc.locate_service_requests(study_instance_uid="1.2.3")
+
+
+@pytest.mark.anyio
+async def test_locate_service_requests_cross_tenant_isolation():
+    row = _sample_encounter_row()
+    sr_a = dict(row["service_requests_props"][0], id="sr-a", resource_id="sr-a")
+    sr_b_unlinked = dict(sr_a, id="sr-b-unlinked", resource_id="sr-b-unlinked")
+    sr_unowned = dict(sr_a, id="sr-unowned", resource_id="sr-unowned")
+    is_b_unlinked = dict(row["imaging_studies_props"][0], id="is-b-unlinked", resource_id="is-b-unlinked")
+
+    locator_row = {
+        "matched_patients": [
+            {"id": "pat-a", "group_ids": ["grp-a"]},
+            {"id": "pat-b", "group_ids": ["grp-b"]},
+        ],
+        "matched_studies": [
+            {
+                "id": "st-a",
+                "study_instance_uid": "1.2.840.10008.1",
+                "accession_number": "ACC-SHARED",
+                "study_group_ids": ["grp-a"],
+                "patient_group_ids": ["grp-a"],
+            },
+            {
+                "id": "st-b",
+                "study_instance_uid": "1.2.840.10008.2",
+                "accession_number": "ACC-SHARED",
+                "study_group_ids": ["grp-b"],
+                "patient_group_ids": ["grp-b"],
+            },
+        ],
+        "sr_hits": [
+            {
+                "props": sr_a,
+                "link_path": "PATIENT_SUBJECT",
+                "enc_props": None,
+                "enc_owning_group_ids": [],
+                "enc_fallback_group_ids": [],
+                "study_group_ids": [],
+                "patient_group_ids": ["grp-a"],
+            },
+            {
+                "props": sr_b_unlinked,
+                "link_path": "FULFILLED_BY",
+                "enc_props": None,
+                "enc_owning_group_ids": [],
+                "enc_fallback_group_ids": [],
+                "study_group_ids": ["grp-b"],
+                "patient_group_ids": ["grp-a"],
+            },
+            {
+                "props": sr_unowned,
+                "link_path": "ACCESSION_IDENTIFIER",
+                "enc_props": None,
+                "enc_owning_group_ids": [],
+                "enc_fallback_group_ids": [],
+                "study_group_ids": [],
+                "patient_group_ids": [],
+            },
+        ],
+        "is_hits": [
+            {
+                "props": is_b_unlinked,
+                "link_path": "REFERENCES_STUDY",
+                "enc_props": None,
+                "enc_owning_group_ids": [],
+                "enc_fallback_group_ids": [],
+                "study_group_ids": ["grp-b"],
+                "patient_group_ids": [],
+            },
+        ],
+    }
+
+    client = MagicMock()
+    client.execute_query = AsyncMock(return_value=[locator_row])
+    svc = FhirService(client=client)
+
+    with patch("gosmart_graphite.service.fhir_service.record_audit"):
+        res_a = await svc.locate_service_requests(accession_number="ACC-SHARED", accessible_group_ids=["grp-a"])
+    assert [s.id for s in res_a.matched_studies] == ["st-a"]
+    assert [s.id for s in res_a.unlinked_service_requests] == ["sr-a"]
+    assert res_a.unlinked_imaging_studies == []
+
+    # Empty accessible groups must deny everything without leaking existence
+    with patch("gosmart_graphite.service.fhir_service.record_audit") as mock_audit_empty:
+        with pytest.raises(ServiceRequestNotFoundError, match="No DICOM study/patient"):
+            await svc.locate_service_requests(accession_number="ACC-SHARED", accessible_group_ids=[])
+    assert mock_audit_empty.call_args.kwargs["details"]["dicom_exists"] is False
+
+    # Cross-tenant patient existence must not leak to another tenant on 404
+    patient_only_row = {
+        "matched_patients": [{"id": "pat-b", "group_ids": ["grp-b"]}],
+        "matched_studies": [],
+        "sr_hits": [],
+        "is_hits": [],
+    }
+    client.execute_query = AsyncMock(return_value=[patient_only_row])
+    with patch("gosmart_graphite.service.fhir_service.record_audit") as mock_audit_pat:
+        with pytest.raises(ServiceRequestNotFoundError, match="No DICOM study/patient"):
+            await svc.locate_service_requests(patient_id="MRN-B", accessible_group_ids=["grp-c"])
+    assert mock_audit_pat.call_args.kwargs["details"]["dicom_exists"] is False
+
+    # Admin (accessible_group_ids=None) sees both studies and unowned records
+    client.execute_query = AsyncMock(return_value=[locator_row])
+    with patch("gosmart_graphite.service.fhir_service.record_audit"):
+        res_admin = await svc.locate_service_requests(accession_number="ACC-SHARED", accessible_group_ids=None)
+    assert {s.id for s in res_admin.matched_studies} == {"st-a", "st-b"}
+    assert {s.id for s in res_admin.unlinked_service_requests} == {"sr-a", "sr-b-unlinked", "sr-unowned"}
+
+
+@pytest.mark.anyio
+async def test_upsert_and_link_invalidate_encounter_cache():
+    from fhir.resources.R4B.condition import Condition
+
+    from gosmart_graphite.service.fhir_service import EncRelevantResources
+
+    row1 = _sample_encounter_row()
+    row2 = _sample_encounter_row()
+    row2["encounter_props"]["id"] = "enc-uuid-2"
+    row2["encounter_props"]["resource_id"] = "enc-202"
+
+    client = MagicMock()
+    client.execute_query = AsyncMock(side_effect=[[row1], [row2]])
+    graph_mock = MagicMock()
+    graph_mock.init_schema_constraints = AsyncMock()
+    svc = FhirService(client=client, graph_svc=graph_mock)
+
+    with patch("gosmart_graphite.service.fhir_service.record_audit"):
+        await svc.get_encounter_clinical_context("enc-uuid-1")
+        await svc.get_encounter_clinical_context("enc-uuid-2")
+    assert _ENCOUNTER_CONTEXT_CACHE.get(("enc-uuid-1", False, ""), ttl_sec=300) is not None
+    assert _ENCOUNTER_CONTEXT_CACHE.get(("enc-uuid-2", False, ""), ttl_sec=300) is not None
+
+    cond_bundle = EncRelevantResources(
+        conditions=[
+            Condition.model_validate(
+                {
+                    "resourceType": "Condition",
+                    "id": "cond-cache-test",
+                    "code": {"text": "Test"},
+                    "subject": {"reference": "Patient/pat-1"},
+                }
+            )
+        ]
+    )
+
+    # UNCHANGED upsert keeps warm cache intact
+    client.execute_query = AsyncMock(
+        return_value=[
+            {
+                "id": "cond-node-1",
+                "uid": "Condition/cond-cache-test",
+                "resource_id": "cond-cache-test",
+                "action": "UNCHANGED",
+            }
+        ]
+    )
+    await svc.upsert_relevant_resources(cond_bundle)
+    assert _ENCOUNTER_CONTEXT_CACHE.get(("enc-uuid-1", False, ""), ttl_sec=300) is not None
+    assert _ENCOUNTER_CONTEXT_CACHE.get(("enc-uuid-2", False, ""), ttl_sec=300) is not None
+
+    # UPDATED non-Encounter node clears warm cache
+    client.execute_query = AsyncMock(
+        return_value=[
+            {
+                "id": "cond-node-1",
+                "uid": "Condition/cond-cache-test",
+                "resource_id": "cond-cache-test",
+                "action": "UPDATE",
+            }
+        ]
+    )
+    await svc.upsert_relevant_resources(cond_bundle)
+    assert _ENCOUNTER_CONTEXT_CACHE.get(("enc-uuid-1", False, ""), ttl_sec=300) is None
+    assert _ENCOUNTER_CONTEXT_CACHE.get(("enc-uuid-2", False, ""), ttl_sec=300) is None
+
+    # Re-warm both entries; GROUP_NOT_FOUND does not evict
+    client.execute_query = AsyncMock(side_effect=[[row1], [row2]])
+    with patch("gosmart_graphite.service.fhir_service.record_audit"):
+        await svc.get_encounter_clinical_context("enc-uuid-1")
+        await svc.get_encounter_clinical_context("enc-uuid-2")
+    client.execute_query = AsyncMock(return_value=[])
+    res_missing = await svc.link_encounter_to_group("enc-uuid-1", "grp-missing")
+    assert res_missing["status"] == "GROUP_NOT_FOUND"
+    assert _ENCOUNTER_CONTEXT_CACHE.get(("enc-uuid-1", False, ""), ttl_sec=300) is not None
+
+    # LINKED invalidates only target encounter
+    client.execute_query = AsyncMock(
+        side_effect=[
+            [{"id": "grp-a", "action": "CREATE", "is_active": True}],
+            [
+                {
+                    "id": "rel-1",
+                    "type": "BELONGS_TO",
+                    "start_node_id": "enc-uuid-1",
+                    "end_node_id": "grp-a",
+                    "action": "CREATE",
+                }
+            ],
+        ]
+    )
+    res_linked = await svc.link_encounter_to_group("enc-uuid-1", "grp-a")
+    assert res_linked["status"] == "LINKED"
+    assert _ENCOUNTER_CONTEXT_CACHE.get(("enc-uuid-1", False, ""), ttl_sec=300) is None
+    assert _ENCOUNTER_CONTEXT_CACHE.get(("enc-uuid-2", False, ""), ttl_sec=300) is not None
+
+
+@pytest.mark.anyio
+async def test_diagnostic_report_html_sanitization():
+    malicious_html = (
+        "<!DOCTYPE html><html><head><title>SecretTitle</title><style>body{display:none}</style></head>"
+        "<body><!-- comment -->"
+        "<h2>Findings</h2>"
+        "<script>alert(1)</script>"
+        '<iframe src="https://evil.example">frame-text</iframe>'
+        '<svg onload="alert(1)"><circle/></svg>'
+        '<embed src="https://evil.example/x">'
+        '<input value="pw">'
+        '<p onclick="alert(1)" style="color:red">Normal &amp; clear &lt;ok&gt;</p>'
+        '<a href="javascript:alert(1)" onclick="alert(2)">BadJS</a>'
+        '<a href="java\tscript:alert(1)">BadObf</a>'
+        '<a href="data:text/html,<script>1</script>">BadData</a>'
+        '<a href="//evil.example/x">ProtoRel</a>'
+        '<a href="https://hospital.example/doc?a=1&b=2" style="x">GoodLink</a>'
+        '<a href="mailto:rad@hospital.example">Mail</a>'
+        '<table style="x"><tr onclick="y"><td colspan="2" scope="col" data-evil="z">Cell</td></tr></table>'
+        "<div><b>Unclosed"
+        "</body></html>"
+    )
+    script_only_html = "<!DOCTYPE html><html><script>alert(1)</script></html>"
+
+    row = _sample_encounter_row()
+    row["diagnostic_reports_props"][0]["resource"] = json.dumps(
+        {
+            "resourceType": "DiagnosticReport",
+            "id": "dr-101",
+            "presentedForm": [
+                {
+                    "contentType": "text/html",
+                    "title": "Malicious",
+                    "data": base64.b64encode(malicious_html.encode("utf-8")).decode("ascii"),
+                },
+                {
+                    "contentType": "text/html",
+                    "title": "ScriptOnly",
+                    "data": base64.b64encode(script_only_html.encode("utf-8")).decode("ascii"),
+                },
+            ],
+        }
+    )
+
+    client = MagicMock()
+    client.execute_query = AsyncMock(return_value=[row])
+    svc = FhirService(client=client)
+    with patch("gosmart_graphite.service.fhir_service.record_audit"):
+        ctx = await svc.get_encounter_clinical_context("enc-uuid-1", accessible_group_ids=["grp-a"])
+
+    assert ctx is not None
+    by_title = {att.title: att for att in ctx.diagnostic_reports[0].attachments}
+    cleaned = by_title["Malicious"].html_content or ""
+
+    for forbidden in (
+        "<script",
+        "alert(1)",
+        "alert(2)",
+        "<style",
+        "display:none",
+        "<iframe",
+        "frame-text",
+        "<svg",
+        "<embed",
+        "<input",
+        "onclick",
+        "onload",
+        "style=",
+        "javascript:",
+        "data:text/html",
+        "//evil.example",
+        "data-evil",
+        "<!--",
+        "SecretTitle",
+        "<!DOCTYPE",
+    ):
+        assert forbidden not in cleaned
+
+    assert "<h2>Findings</h2>" in cleaned
+    assert "<p>Normal &amp; clear &lt;ok&gt;</p>" in cleaned
+    assert 'href="https://hospital.example/doc?a=1&amp;b=2"' in cleaned
+    assert 'rel="noopener noreferrer"' in cleaned
+    assert 'href="mailto:rad@hospital.example"' in cleaned
+    assert '<td colspan="2" scope="col">Cell</td>' in cleaned
+    assert "<div><b>Unclosed</b></div>" in cleaned
+
+    assert by_title["ScriptOnly"].html_content is None
+    assert by_title["ScriptOnly"].note is not None
+    assert ctx.diagnostic_reports[0].has_html_attachment is True
 
 
 @pytest.mark.anyio

@@ -229,7 +229,11 @@ class DiagnosticReportAttachment(BaseModel):
     url: Optional[str] = None
     html_content: Optional[str] = Field(
         default=None,
-        description="Decoded HTML content returned only when detected content_type is 'text/html'",
+        description=(
+            "Server-sanitized HTML content returned only when detected content_type is 'text/html'. "
+            "Clients must still treat this field as untrusted HTML (e.g. render inside a sandboxed "
+            "iframe without allow-scripts or sanitize with DOMPurify before inserting into the DOM)."
+        ),
     )
     note: Optional[str] = None
 

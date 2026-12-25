@@ -450,7 +450,8 @@ async def get_encounter_clinical_context(
     ImagingStudy, ServiceRequest, and DiagnosticReport nodes plus referenced Location,
     Organization, and Practitioner nodes. Uses short '(SYSTEM:CODE)' annotations (no long URLs)
     and ISO 8601 dates; decodes plain-text DiagnosticReport findings/conclusions, returns
-    text/html attachments as html_content for web rendering, and indicates PDF/binary/other
+    text/html attachments as server-sanitized html_content (clients must still treat it as
+    untrusted HTML, e.g. sandboxed iframe or DOMPurify), and indicates PDF/binary/other
     attachments without decoding them. Backed by a 5-minute TTL cache so follow-up calls
     (e.g. 'Give me the conditions', 'Show me the report', 'Give me lab results') with
     resource_types filtering reuse the cached Encounter subgraph without re-querying Neo4j.

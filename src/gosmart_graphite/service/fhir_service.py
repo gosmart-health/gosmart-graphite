@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import html
 import json
 import re
 import threading
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from html.parser import HTMLParser
 from typing import Any, LiteralString, Mapping, Optional, Sequence, Union
+from urllib.parse import urlsplit
 
 import httpx
 from fhir.resources.R4B.condition import Condition
@@ -2336,6 +2338,12 @@ class FhirService:
                 action=rel_info["action"],
             )
 
+        has_changes = any(n.get("action") != "UNCHANGED" for n in upserted_nodes) or any(
+            r.get("action") != "UNCHANGED" for r in upserted_relations
+        )
+        if has_changes:
+            self.invalidate_encounter_cache()
+
         return {
             "nodes": upserted_nodes,
             "relationships": upserted_relations,
@@ -2462,6 +2470,7 @@ class FhirService:
             end_node_id=rel_info["end_node_id"],
             action=rel_info["action"],
         )
+        self.invalidate_encounter_cache([encounter_id])
         return {
             "linked": True,
             "status": "LINKED",
@@ -2559,8 +2568,9 @@ class FhirService:
         Procedure, ImagingStudy, ServiceRequest, DiagnosticReport via :PERFORMED_IN),
         plus linked FHIR_Patient, Location, Organization, and Practitioner nodes.
 
-        Cache hits return immediately with ``cache_hit=True`` and emit NO audit or
-        info logs. Cache misses emit ``AuditAction.FHIR_ENCOUNTER_CONTEXT_ACCESSED``.
+        Both cache misses and cache hits (authorized ``200`` and denied ``403``) emit
+        ``AuditAction.FHIR_ENCOUNTER_CONTEXT_ACCESSED`` with ``cache_hit`` recorded in
+        ``details``. Info logs are emitted on cache misses only to avoid log spam.
         """
         clean_enc_id = (encounter_id or "").strip()
         if not clean_enc_id:
@@ -2582,11 +2592,42 @@ class FhirService:
                     cached.fallback_group_ids,
                     accessible_group_ids,
                 ):
+                    record_audit(
+                        action=AuditAction.FHIR_ENCOUNTER_CONTEXT_ACCESSED,
+                        actor_id=actor_id,
+                        actor=actor,
+                        target_id=f"encounter:{clean_enc_id}",
+                        target=f"Encounter {clean_enc_id}",
+                        status_code=403,
+                        status_message="Forbidden",
+                        severity="WARNING",
+                        result="Encounter not accessible in caller group scope",
+                        details={"encounter_id": clean_enc_id, "cache_hit": True, "authorized": False},
+                        test_id=clean_test_id,
+                    )
                     return None
-                # Intentionally NO audit or access logging on cache hit.
                 hit_ctx = cached.context.model_copy(
                     update={"cache_hit": True, "cached_at": cached.cached_at_iso},
                     deep=True,
+                )
+                record_audit(
+                    action=AuditAction.FHIR_ENCOUNTER_CONTEXT_ACCESSED,
+                    actor_id=actor_id,
+                    actor=actor,
+                    target_id=f"encounter:{clean_enc_id}",
+                    target=hit_ctx.encounter.fhir_ref,
+                    status_code=200,
+                    status_message="OK",
+                    severity="INFO",
+                    result="Encounter clinical context retrieved from cache",
+                    details={
+                        "encounter_id": clean_enc_id,
+                        "fhir_ref": hit_ctx.encounter.fhir_ref,
+                        "cache_hit": True,
+                        "counts": hit_ctx.counts,
+                        "resource_types": sorted(t.value for t in selected_types) if selected_types else None,
+                    },
+                    test_id=clean_test_id,
                 )
                 return _slice_encounter_context(hit_ctx, selected_types)
 
@@ -2740,7 +2781,19 @@ class FhirService:
         )
         row = records[0] if records else {}
         matched_studies_raw = row.get("matched_studies") or []
-        matched_dicom_patient_exists = bool(row.get("matched_dicom_patient_exists", False))
+        matched_patients_raw = row.get("matched_patients") or []
+        accessible_patient_exists = False
+        for pat in matched_patients_raw:
+            if not isinstance(pat, Mapping):
+                continue
+            pat_groups = frozenset(str(g) for g in (pat.get("group_ids") or []) if g)
+            if _is_encounter_accessible(pat_groups, frozenset(), accessible_group_ids):
+                accessible_patient_exists = True
+                break
+        matched_dicom_patient_exists = bool(
+            accessible_patient_exists
+            or (accessible_group_ids is None and row.get("matched_dicom_patient_exists", False))
+        )
         sr_hits = row.get("sr_hits") or []
         is_hits = row.get("is_hits") or []
 
@@ -2751,6 +2804,10 @@ class FhirService:
                 continue
             sid = str(st["id"])
             if sid in seen_study_ids:
+                continue
+            st_study_groups = frozenset(str(g) for g in (st.get("study_group_ids") or []) if g)
+            st_patient_groups = frozenset(str(g) for g in (st.get("patient_group_ids") or []) if g)
+            if not _is_encounter_accessible(st_study_groups, st_patient_groups, accessible_group_ids):
                 continue
             seen_study_ids.add(sid)
             matched_studies.append(
@@ -2787,12 +2844,9 @@ class FhirService:
                 owning = frozenset(str(g) for g in (hit.get("enc_owning_group_ids") or []) if g)
                 fallback = frozenset(str(g) for g in (hit.get("enc_fallback_group_ids") or []) if g)
                 return _is_encounter_accessible(owning, fallback, accessible_group_ids)
-            if accessible_group_ids is None:
-                return True
-            linked_groups = frozenset(
-                str(g) for g in [*(hit.get("study_group_ids") or []), *(hit.get("patient_group_ids") or [])] if g
-            )
-            return bool(linked_groups.intersection(accessible_group_ids))
+            study_groups = frozenset(str(g) for g in (hit.get("study_group_ids") or []) if g)
+            patient_groups = frozenset(str(g) for g in (hit.get("patient_group_ids") or []) if g)
+            return _is_encounter_accessible(study_groups, patient_groups, accessible_group_ids)
 
         for hit in sr_hits:
             if not isinstance(hit, Mapping):
@@ -3110,6 +3164,191 @@ def _strip_xhtml(html_text: Optional[str]) -> Optional[str]:
         return cleaned or None
     text = parser.get_text().strip()
     return text or None
+
+
+_HTML_ALLOWED_TAGS = frozenset(
+    {
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "p",
+        "div",
+        "span",
+        "br",
+        "hr",
+        "b",
+        "strong",
+        "i",
+        "em",
+        "u",
+        "s",
+        "sub",
+        "sup",
+        "small",
+        "pre",
+        "code",
+        "blockquote",
+        "ul",
+        "ol",
+        "li",
+        "dl",
+        "dt",
+        "dd",
+        "table",
+        "caption",
+        "thead",
+        "tbody",
+        "tfoot",
+        "tr",
+        "th",
+        "td",
+        "colgroup",
+        "col",
+        "a",
+    }
+)
+_HTML_VOID_TAGS = frozenset({"br", "hr", "col"})
+_HTML_DROP_CONTENT_TAGS = frozenset(
+    {
+        "script",
+        "style",
+        "iframe",
+        "frameset",
+        "object",
+        "applet",
+        "noembed",
+        "noframes",
+        "noscript",
+        "template",
+        "svg",
+        "math",
+        "title",
+        "head",
+        "textarea",
+        "xmp",
+        "form",
+        "select",
+        "option",
+        "button",
+    }
+)
+_HTML_ALLOWED_SCOPES = frozenset({"row", "col", "rowgroup", "colgroup"})
+_HTML_ALLOWED_URL_SCHEMES = frozenset({"http", "https", "mailto"})
+
+
+def _sanitize_html_url(raw_url: str) -> Optional[str]:
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return None
+    probe = re.sub(r"[\x00-\x20\x7f]+", "", cleaned)
+    if probe.startswith("//"):
+        return None
+    parsed = urlsplit(probe)
+    if parsed.scheme.lower() not in _HTML_ALLOWED_URL_SCHEMES:
+        return None
+    return cleaned
+
+
+class _SafeHTMLSanitizer(HTMLParser):
+    """Strict allowlist HTML serializer for untrusted clinical report HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._out: list[str] = []
+        self._open_tags: list[str] = []
+        self._drop_stack: list[str] = []
+
+    def _sanitize_attrs(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> list[tuple[str, str]]:
+        safe: list[tuple[str, str]] = []
+        has_href = False
+        for name, raw_val in attrs:
+            if not name or raw_val is None:
+                continue
+            attr = name.lower().strip()
+            val = raw_val.strip()
+            if tag in ("th", "td"):
+                if attr in ("colspan", "rowspan") and val.isdigit():
+                    safe.append((attr, val))
+                elif attr == "scope" and val.lower() in _HTML_ALLOWED_SCOPES:
+                    safe.append((attr, val.lower()))
+            elif tag in ("colgroup", "col") and attr == "span" and val.isdigit():
+                safe.append((attr, val))
+            elif tag == "ol" and attr == "start" and val.isdigit():
+                safe.append((attr, val))
+            elif tag == "a" and attr == "href":
+                safe_url = _sanitize_html_url(val)
+                if safe_url is not None:
+                    safe.append(("href", safe_url))
+                    has_href = True
+        if tag == "a" and has_href:
+            safe.append(("rel", "noopener noreferrer"))
+        return safe
+
+    def _format_start_tag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> str:
+        safe_attrs = self._sanitize_attrs(tag, attrs)
+        if not safe_attrs:
+            return f"<{tag}>"
+        rendered = " ".join(f'{k}="{html.escape(v, quote=True)}"' for k, v in safe_attrs)
+        return f"<{tag} {rendered}>"
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        lower = tag.lower()
+        if lower in _HTML_DROP_CONTENT_TAGS:
+            self._drop_stack.append(lower)
+            return
+        if self._drop_stack or lower not in _HTML_ALLOWED_TAGS:
+            return
+        self._out.append(self._format_start_tag(lower, attrs))
+        if lower not in _HTML_VOID_TAGS:
+            self._open_tags.append(lower)
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        lower = tag.lower()
+        if self._drop_stack or lower in _HTML_DROP_CONTENT_TAGS or lower not in _HTML_ALLOWED_TAGS:
+            return
+        self._out.append(self._format_start_tag(lower, attrs))
+        if lower not in _HTML_VOID_TAGS:
+            self._out.append(f"</{lower}>")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if self._drop_stack:
+            if lower in self._drop_stack:
+                while self._drop_stack:
+                    if self._drop_stack.pop() == lower:
+                        break
+            return
+        if lower not in _HTML_ALLOWED_TAGS or lower in _HTML_VOID_TAGS:
+            return
+        if lower in self._open_tags:
+            while self._open_tags:
+                popped = self._open_tags.pop()
+                self._out.append(f"</{popped}>")
+                if popped == lower:
+                    break
+
+    def handle_data(self, data: str) -> None:
+        if self._drop_stack:
+            return
+        self._out.append(html.escape(data, quote=False))
+
+    def get_sanitized(self) -> str:
+        while self._open_tags:
+            self._out.append(f"</{self._open_tags.pop()}>")
+        return "".join(self._out).strip()
+
+
+def _sanitize_html_content(html_text: Optional[str]) -> str:
+    """Sanitize untrusted HTML report content using a strict tag/attribute allowlist."""
+    if not html_text or not isinstance(html_text, str):
+        return ""
+    sanitizer = _SafeHTMLSanitizer()
+    sanitizer.feed(html_text)
+    sanitizer.close()
+    return sanitizer.get_sanitized()
 
 
 def _clean_base64_str(raw_b64: str) -> str:
@@ -3612,6 +3851,7 @@ def _build_diagnostic_report_summary(props: Mapping[str, Any]) -> DiagnosticRepo
                     )
                 )
             elif detected_mime == "text/html" and decoded_text:
+                sanitized_html = _sanitize_html_content(decoded_text)
                 has_html = True
                 attachments.append(
                     DiagnosticReportAttachment(
@@ -3622,7 +3862,8 @@ def _build_diagnostic_report_summary(props: Mapping[str, Any]) -> DiagnosticRepo
                         decoded=True,
                         size_bytes=size_bytes,
                         url=url,
-                        html_content=decoded_text,
+                        html_content=sanitized_html or None,
+                        note=None if sanitized_html else "HTML attachment contained no safe renderable content",
                     )
                 )
             else:
@@ -4126,12 +4367,27 @@ def _build_locate_service_requests_cypher() -> LiteralString:
       WHERE $patient_id IS NOT NULL
         AND {pat_filter}
         AND pat.patient_id = $patient_id
+      WITH pat
+      OPTIONAL MATCH (pat)-[r_pg:BELONGS_TO]->(gp:Group)
+      WHERE pat IS NOT NULL
+        AND (r_pg.Action IS NULL OR r_pg.Action <> 'DELETE')
+        AND (gp.Action IS NULL OR gp.Action <> 'DELETE')
+        AND coalesce(gp.is_active, true) = true
+      WITH pat, [gid IN collect(DISTINCT gp.id) WHERE gid IS NOT NULL] AS pat_group_ids
       OPTIONAL MATCH (pat)-[r_p_hs:HAS_STUDY]->(s:Study)
       WHERE pat IS NOT NULL
         AND (r_p_hs.Action IS NULL OR r_p_hs.Action <> 'DELETE')
         AND {s_filter}
-      RETURN count(DISTINCT pat) > 0 AS matched_dicom_patient_exists,
-             [x IN collect(DISTINCT s) WHERE x IS NOT NULL] AS st_pat
+      WITH pat, pat_group_ids, [x IN collect(DISTINCT s) WHERE x IS NOT NULL] AS pat_studies
+      WITH [x IN collect(CASE WHEN pat IS NOT NULL THEN {{
+              id: pat.id,
+              group_ids: pat_group_ids
+           }} END) WHERE x IS NOT NULL] AS matched_patients,
+           collect(pat_studies) AS pat_study_lists
+      UNWIND CASE WHEN size(pat_study_lists) = 0 THEN [[]] ELSE pat_study_lists END AS psl
+      UNWIND CASE WHEN size(psl) = 0 THEN [null] ELSE psl END AS ps
+      RETURN matched_patients,
+             [x IN collect(DISTINCT ps) WHERE x IS NOT NULL] AS st_pat
     }}
     CALL () {{
       OPTIONAL MATCH (fp:FHIR_Patient)
@@ -4140,37 +4396,43 @@ def _build_locate_service_requests_cypher() -> LiteralString:
         AND (('|' + $patient_id) IN coalesce(fp.identifiers, []) OR fp.resource_id = $patient_id)
       RETURN [x IN collect(DISTINCT fp) WHERE x IS NOT NULL] AS matched_fps
     }}
-    WITH matched_dicom_patient_exists,
+    WITH matched_patients,
          matched_fps,
          st_direct + st_series + st_inst + st_pat AS raw_studies
     UNWIND CASE WHEN size(raw_studies) = 0 THEN [null] ELSE raw_studies END AS st_item
-    WITH matched_dicom_patient_exists, matched_fps, collect(DISTINCT st_item) AS studies_dedup
-    WITH matched_dicom_patient_exists, matched_fps, [x IN studies_dedup WHERE x IS NOT NULL] AS matched_studies
+    WITH matched_patients, matched_fps, collect(DISTINCT st_item) AS studies_dedup
+    WITH matched_patients, matched_fps, [x IN studies_dedup WHERE x IS NOT NULL] AS matched_studies
     CALL (matched_studies) {{
       UNWIND CASE WHEN size(matched_studies) = 0 THEN [null] ELSE matched_studies END AS ms
-      OPTIONAL MATCH (ms)-[r_sg:PERFORMED_AT]->(gs:Group)
-      WHERE ms IS NOT NULL
-        AND (r_sg.Action IS NULL OR r_sg.Action <> 'DELETE')
-        AND (gs.Action IS NULL OR gs.Action <> 'DELETE')
-        AND coalesce(gs.is_active, true) = true
-      OPTIONAL MATCH (pat_ms:Patient)-[r_pms:HAS_STUDY]->(ms)
-      WHERE ms IS NOT NULL
-        AND (r_pms.Action IS NULL OR r_pms.Action <> 'DELETE')
-        AND (pat_ms.Action IS NULL OR pat_ms.Action <> 'DELETE')
-      OPTIONAL MATCH (pat_ms)-[r_pg:BELONGS_TO]->(gp:Group)
-      WHERE pat_ms IS NOT NULL
-        AND (r_pg.Action IS NULL OR r_pg.Action <> 'DELETE')
-        AND (gp.Action IS NULL OR gp.Action <> 'DELETE')
-        AND coalesce(gp.is_active, true) = true
-      RETURN [x IN collect(DISTINCT CASE WHEN ms IS NOT NULL THEN {{
+      CALL (ms) {{
+        OPTIONAL MATCH (ms)-[r_sg:PERFORMED_AT]->(gs:Group)
+        WHERE ms IS NOT NULL
+          AND (r_sg.Action IS NULL OR r_sg.Action <> 'DELETE')
+          AND (gs.Action IS NULL OR gs.Action <> 'DELETE')
+          AND coalesce(gs.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT gs.id) WHERE gid IS NOT NULL] AS ms_study_group_ids
+      }}
+      CALL (ms) {{
+        OPTIONAL MATCH (pat_ms:Patient)-[r_pms:HAS_STUDY]->(ms)
+        WHERE ms IS NOT NULL
+          AND (r_pms.Action IS NULL OR r_pms.Action <> 'DELETE')
+          AND (pat_ms.Action IS NULL OR pat_ms.Action <> 'DELETE')
+        OPTIONAL MATCH (pat_ms)-[r_pg:BELONGS_TO]->(gp:Group)
+        WHERE pat_ms IS NOT NULL
+          AND (r_pg.Action IS NULL OR r_pg.Action <> 'DELETE')
+          AND (gp.Action IS NULL OR gp.Action <> 'DELETE')
+          AND coalesce(gp.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT gp.id) WHERE gid IS NOT NULL] AS ms_patient_group_ids
+      }}
+      RETURN [x IN collect(CASE WHEN ms IS NOT NULL THEN {{
           id: ms.id,
           study_instance_uid: ms.study_instance_uid,
           accession_number: ms.accession_number,
           study_date: ms.study_date,
-          study_description: ms.study_description
-      }} END) WHERE x IS NOT NULL] AS matched_studies_out,
-      [gid IN collect(DISTINCT gs.id) WHERE gid IS NOT NULL] AS all_study_group_ids,
-      [gid IN collect(DISTINCT gp.id) WHERE gid IS NOT NULL] AS all_patient_group_ids
+          study_description: ms.study_description,
+          study_group_ids: ms_study_group_ids,
+          patient_group_ids: ms_patient_group_ids
+      }} END) WHERE x IS NOT NULL] AS matched_studies_out
     }}
     CALL (matched_studies) {{
       UNWIND CASE WHEN size(matched_studies) = 0 THEN [null] ELSE matched_studies END AS ms
@@ -4232,10 +4494,8 @@ def _build_locate_service_requests_cypher() -> LiteralString:
       RETURN [x IN collect(DISTINCT sr) WHERE x IS NOT NULL] AS sr_via_pat,
              [x IN collect(DISTINCT img) WHERE x IS NOT NULL] AS is_via_pat
     }}
-    WITH matched_dicom_patient_exists,
+    WITH matched_patients,
          matched_studies_out,
-         all_study_group_ids,
-         all_patient_group_ids,
          sr_via_fb,
          sr_via_acc,
          sr_via_pat,
@@ -4252,10 +4512,8 @@ def _build_locate_service_requests_cypher() -> LiteralString:
         AND {sr_filter}
       RETURN [x IN collect(DISTINCT sr) WHERE x IS NOT NULL] AS sr_via_based_on
     }}
-    WITH matched_dicom_patient_exists,
+    WITH matched_patients,
          matched_studies_out,
-         all_study_group_ids,
-         all_patient_group_ids,
          [x IN sr_via_fb | {{node: x, path: 'FULFILLED_BY'}}]
          + [x IN sr_via_based_on | {{
              node: x,
@@ -4273,93 +4531,186 @@ def _build_locate_service_requests_cypher() -> LiteralString:
          + [x IN (CASE WHEN size(is_via_study) > 0 THEN [] ELSE is_via_inst END)
             | {{node: x, path: 'REFERENCES_INSTANCE'}}]
          + [x IN is_via_pat | {{node: x, path: 'PATIENT_SUBJECT'}}] AS is_tagged
-    CALL (sr_tagged, all_study_group_ids, all_patient_group_ids) {{
+    CALL (sr_tagged) {{
       UNWIND CASE WHEN size(sr_tagged) = 0 THEN [null] ELSE sr_tagged END AS item
-      WITH item.node AS sr, item.path AS link_path, all_study_group_ids, all_patient_group_ids
+      WITH item.node AS sr, item.path AS link_path
       OPTIONAL MATCH (sr)-[r_enc:PERFORMED_IN]->(enc:Encounter)
       WHERE sr IS NOT NULL
         AND (r_enc.Action IS NULL OR r_enc.Action <> 'DELETE')
         AND {enc_filter}
-      OPTIONAL MATCH (enc)-[r_eg:BELONGS_TO]->(eg:Group)
-      WHERE enc IS NOT NULL
-        AND (r_eg.Action IS NULL OR r_eg.Action <> 'DELETE')
-        AND (eg.Action IS NULL OR eg.Action <> 'DELETE')
-        AND coalesce(eg.is_active, true) = true
-      OPTIONAL MATCH (sr)-[r_sr_st:FULFILLED_BY]->(sr_st:Study)-[r_sr_sg:PERFORMED_AT]->(sr_sg:Group)
-      WHERE sr IS NOT NULL
-        AND (r_sr_st.Action IS NULL OR r_sr_st.Action <> 'DELETE')
-        AND (sr_st.Action IS NULL OR sr_st.Action <> 'DELETE')
-        AND (r_sr_sg.Action IS NULL OR r_sr_sg.Action <> 'DELETE')
-        AND (sr_sg.Action IS NULL OR sr_sg.Action <> 'DELETE')
-        AND coalesce(sr_sg.is_active, true) = true
-      OPTIONAL MATCH (enc)-[r_efp:SUBJECT]->(efp:FHIR_Patient)
-                     <-[r_esa:SAME_AS]-(ep:Patient)-[r_epg:BELONGS_TO]->(epg:Group)
-      WHERE enc IS NOT NULL
-        AND (r_efp.Action IS NULL OR r_efp.Action <> 'DELETE')
-        AND (efp.Action IS NULL OR efp.Action <> 'DELETE')
-        AND (r_esa.Action IS NULL OR r_esa.Action <> 'DELETE')
-        AND (ep.Action IS NULL OR ep.Action <> 'DELETE')
-        AND (r_epg.Action IS NULL OR r_epg.Action <> 'DELETE')
-        AND (epg.Action IS NULL OR epg.Action <> 'DELETE')
-        AND coalesce(epg.is_active, true) = true
-      WITH sr, link_path, enc, all_study_group_ids, all_patient_group_ids,
-           [gid IN collect(DISTINCT eg.id) WHERE gid IS NOT NULL] AS enc_owning,
-           [gid IN collect(DISTINCT sr_sg.id) WHERE gid IS NOT NULL] AS sr_s_gids,
-           [gid IN collect(DISTINCT epg.id) WHERE gid IS NOT NULL] AS ep_gids
+      CALL (enc) {{
+        OPTIONAL MATCH (enc)-[r_eg:BELONGS_TO]->(eg:Group)
+        WHERE enc IS NOT NULL
+          AND (r_eg.Action IS NULL OR r_eg.Action <> 'DELETE')
+          AND (eg.Action IS NULL OR eg.Action <> 'DELETE')
+          AND coalesce(eg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT eg.id) WHERE gid IS NOT NULL] AS enc_owning
+      }}
+      CALL (enc) {{
+        OPTIONAL MATCH (enc)-[r_efp:SUBJECT]->(efp:FHIR_Patient)
+                       <-[r_esa:SAME_AS]-(ep:Patient)-[r_epg:BELONGS_TO]->(epg:Group)
+        WHERE enc IS NOT NULL
+          AND (r_efp.Action IS NULL OR r_efp.Action <> 'DELETE')
+          AND (efp.Action IS NULL OR efp.Action <> 'DELETE')
+          AND (r_esa.Action IS NULL OR r_esa.Action <> 'DELETE')
+          AND (ep.Action IS NULL OR ep.Action <> 'DELETE')
+          AND (r_epg.Action IS NULL OR r_epg.Action <> 'DELETE')
+          AND (epg.Action IS NULL OR epg.Action <> 'DELETE')
+          AND coalesce(epg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT epg.id) WHERE gid IS NOT NULL] AS ep_gids
+      }}
+      CALL (sr) {{
+        OPTIONAL MATCH (sr)-[r_sr_st:FULFILLED_BY]->(sr_st:Study)-[r_sr_sg:PERFORMED_AT]->(sr_sg:Group)
+        WHERE sr IS NOT NULL
+          AND (r_sr_st.Action IS NULL OR r_sr_st.Action <> 'DELETE')
+          AND (sr_st.Action IS NULL OR sr_st.Action <> 'DELETE')
+          AND (r_sr_sg.Action IS NULL OR r_sr_sg.Action <> 'DELETE')
+          AND (sr_sg.Action IS NULL OR sr_sg.Action <> 'DELETE')
+          AND coalesce(sr_sg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT sr_sg.id) WHERE gid IS NOT NULL] AS sr_s_gids
+      }}
+      CALL (sr) {{
+        OPTIONAL MATCH (sr)-[r_sr_st2:FULFILLED_BY]->(sr_st2:Study)
+                       <-[r_sr_hs:HAS_STUDY]-(sr_sp:Patient)-[r_sr_spg:BELONGS_TO]->(sr_spg:Group)
+        WHERE sr IS NOT NULL
+          AND (r_sr_st2.Action IS NULL OR r_sr_st2.Action <> 'DELETE')
+          AND (sr_st2.Action IS NULL OR sr_st2.Action <> 'DELETE')
+          AND (r_sr_hs.Action IS NULL OR r_sr_hs.Action <> 'DELETE')
+          AND (sr_sp.Action IS NULL OR sr_sp.Action <> 'DELETE')
+          AND (r_sr_spg.Action IS NULL OR r_sr_spg.Action <> 'DELETE')
+          AND (sr_spg.Action IS NULL OR sr_spg.Action <> 'DELETE')
+          AND coalesce(sr_spg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT sr_spg.id) WHERE gid IS NOT NULL] AS sr_st_pat_gids
+      }}
+      CALL (sr) {{
+        OPTIONAL MATCH (sr)-[r_sfp:SUBJECT]->(sfp:FHIR_Patient)
+                       <-[r_ssa:SAME_AS]-(sp:Patient)-[r_spg:BELONGS_TO]->(spg:Group)
+        WHERE sr IS NOT NULL
+          AND (r_sfp.Action IS NULL OR r_sfp.Action <> 'DELETE')
+          AND (sfp.Action IS NULL OR sfp.Action <> 'DELETE')
+          AND (r_ssa.Action IS NULL OR r_ssa.Action <> 'DELETE')
+          AND (sp.Action IS NULL OR sp.Action <> 'DELETE')
+          AND (r_spg.Action IS NULL OR r_spg.Action <> 'DELETE')
+          AND (spg.Action IS NULL OR spg.Action <> 'DELETE')
+          AND coalesce(spg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT spg.id) WHERE gid IS NOT NULL] AS sr_pat_gids
+      }}
       RETURN [x IN collect(CASE WHEN sr IS NOT NULL THEN {{
           props: properties(sr),
           link_path: link_path,
           enc_props: properties(enc),
           enc_owning_group_ids: enc_owning,
-          enc_fallback_group_ids: ep_gids + sr_s_gids,
-          study_group_ids: sr_s_gids + all_study_group_ids,
-          patient_group_ids: ep_gids + all_patient_group_ids
+          enc_fallback_group_ids: CASE
+            WHEN size(sr_s_gids) > 0 THEN sr_s_gids
+            ELSE ep_gids + sr_st_pat_gids + sr_pat_gids
+          END,
+          study_group_ids: sr_s_gids,
+          patient_group_ids: ep_gids + sr_st_pat_gids + sr_pat_gids
       }} END) WHERE x IS NOT NULL] AS sr_hits
     }}
-    CALL (is_tagged, all_study_group_ids, all_patient_group_ids) {{
+    CALL (is_tagged) {{
       UNWIND CASE WHEN size(is_tagged) = 0 THEN [null] ELSE is_tagged END AS item
-      WITH item.node AS img, item.path AS link_path, all_study_group_ids, all_patient_group_ids
+      WITH item.node AS img, item.path AS link_path
       OPTIONAL MATCH (img)-[r_enc:PERFORMED_IN]->(enc:Encounter)
       WHERE img IS NOT NULL
         AND (r_enc.Action IS NULL OR r_enc.Action <> 'DELETE')
         AND {enc_filter}
-      OPTIONAL MATCH (enc)-[r_eg:BELONGS_TO]->(eg:Group)
-      WHERE enc IS NOT NULL
-        AND (r_eg.Action IS NULL OR r_eg.Action <> 'DELETE')
-        AND (eg.Action IS NULL OR eg.Action <> 'DELETE')
-        AND coalesce(eg.is_active, true) = true
-      OPTIONAL MATCH (img)-[r_is_st:REFERENCES_STUDY]->(is_st:Study)-[r_is_sg:PERFORMED_AT]->(is_sg:Group)
-      WHERE img IS NOT NULL
-        AND (r_is_st.Action IS NULL OR r_is_st.Action <> 'DELETE')
-        AND (is_st.Action IS NULL OR is_st.Action <> 'DELETE')
-        AND (r_is_sg.Action IS NULL OR r_is_sg.Action <> 'DELETE')
-        AND (is_sg.Action IS NULL OR is_sg.Action <> 'DELETE')
-        AND coalesce(is_sg.is_active, true) = true
-      OPTIONAL MATCH (enc)-[r_efp:SUBJECT]->(efp:FHIR_Patient)
-                     <-[r_esa:SAME_AS]-(ep:Patient)-[r_epg:BELONGS_TO]->(epg:Group)
-      WHERE enc IS NOT NULL
-        AND (r_efp.Action IS NULL OR r_efp.Action <> 'DELETE')
-        AND (efp.Action IS NULL OR efp.Action <> 'DELETE')
-        AND (r_esa.Action IS NULL OR r_esa.Action <> 'DELETE')
-        AND (ep.Action IS NULL OR ep.Action <> 'DELETE')
-        AND (r_epg.Action IS NULL OR r_epg.Action <> 'DELETE')
-        AND (epg.Action IS NULL OR epg.Action <> 'DELETE')
-        AND coalesce(epg.is_active, true) = true
-      WITH img, link_path, enc, all_study_group_ids, all_patient_group_ids,
-           [gid IN collect(DISTINCT eg.id) WHERE gid IS NOT NULL] AS enc_owning,
-           [gid IN collect(DISTINCT is_sg.id) WHERE gid IS NOT NULL] AS is_s_gids,
-           [gid IN collect(DISTINCT epg.id) WHERE gid IS NOT NULL] AS ep_gids
+      CALL (enc) {{
+        OPTIONAL MATCH (enc)-[r_eg:BELONGS_TO]->(eg:Group)
+        WHERE enc IS NOT NULL
+          AND (r_eg.Action IS NULL OR r_eg.Action <> 'DELETE')
+          AND (eg.Action IS NULL OR eg.Action <> 'DELETE')
+          AND coalesce(eg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT eg.id) WHERE gid IS NOT NULL] AS enc_owning
+      }}
+      CALL (enc) {{
+        OPTIONAL MATCH (enc)-[r_efp:SUBJECT]->(efp:FHIR_Patient)
+                       <-[r_esa:SAME_AS]-(ep:Patient)-[r_epg:BELONGS_TO]->(epg:Group)
+        WHERE enc IS NOT NULL
+          AND (r_efp.Action IS NULL OR r_efp.Action <> 'DELETE')
+          AND (efp.Action IS NULL OR efp.Action <> 'DELETE')
+          AND (r_esa.Action IS NULL OR r_esa.Action <> 'DELETE')
+          AND (ep.Action IS NULL OR ep.Action <> 'DELETE')
+          AND (r_epg.Action IS NULL OR r_epg.Action <> 'DELETE')
+          AND (epg.Action IS NULL OR epg.Action <> 'DELETE')
+          AND coalesce(epg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT epg.id) WHERE gid IS NOT NULL] AS ep_gids
+      }}
+      CALL (img) {{
+        OPTIONAL MATCH (img)-[r_is_st:REFERENCES_STUDY]->(st1:Study)
+        WHERE img IS NOT NULL
+          AND (r_is_st.Action IS NULL OR r_is_st.Action <> 'DELETE')
+          AND (st1.Action IS NULL OR st1.Action <> 'DELETE')
+        WITH img, [x IN collect(DISTINCT st1) WHERE x IS NOT NULL] AS st_direct
+        OPTIONAL MATCH (img)-[r_is_se:REFERENCES_SERIES]->(se1:Series)<-[r_hs1:HAS_SERIES]-(st2:Study)
+        WHERE img IS NOT NULL
+          AND (r_is_se.Action IS NULL OR r_is_se.Action <> 'DELETE')
+          AND (se1.Action IS NULL OR se1.Action <> 'DELETE')
+          AND (r_hs1.Action IS NULL OR r_hs1.Action <> 'DELETE')
+          AND (st2.Action IS NULL OR st2.Action <> 'DELETE')
+        WITH img, st_direct, [x IN collect(DISTINCT st2) WHERE x IS NOT NULL] AS st_via_se
+        OPTIONAL MATCH (img)-[r_is_in:REFERENCES_INSTANCE]->(i1:Instance)
+                       <-[r_hi1:HAS_INSTANCE]-(se2:Series)<-[r_hs2:HAS_SERIES]-(st3:Study)
+        WHERE img IS NOT NULL
+          AND (r_is_in.Action IS NULL OR r_is_in.Action <> 'DELETE')
+          AND (i1.Action IS NULL OR i1.Action <> 'DELETE')
+          AND (r_hi1.Action IS NULL OR r_hi1.Action <> 'DELETE')
+          AND (se2.Action IS NULL OR se2.Action <> 'DELETE')
+          AND (r_hs2.Action IS NULL OR r_hs2.Action <> 'DELETE')
+          AND (st3.Action IS NULL OR st3.Action <> 'DELETE')
+        WITH st_direct, st_via_se, [x IN collect(DISTINCT st3) WHERE x IS NOT NULL] AS st_via_in
+        WITH st_direct + st_via_se + st_via_in AS img_studies_raw
+        UNWIND CASE WHEN size(img_studies_raw) = 0 THEN [null] ELSE img_studies_raw END AS img_st
+        WITH collect(DISTINCT img_st) AS img_studies_dedup
+        RETURN [x IN img_studies_dedup WHERE x IS NOT NULL] AS img_studies
+      }}
+      CALL (img_studies) {{
+        UNWIND CASE WHEN size(img_studies) = 0 THEN [null] ELSE img_studies END AS ist
+        OPTIONAL MATCH (ist)-[r_is_sg:PERFORMED_AT]->(is_sg:Group)
+        WHERE ist IS NOT NULL
+          AND (r_is_sg.Action IS NULL OR r_is_sg.Action <> 'DELETE')
+          AND (is_sg.Action IS NULL OR is_sg.Action <> 'DELETE')
+          AND coalesce(is_sg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT is_sg.id) WHERE gid IS NOT NULL] AS is_s_gids
+      }}
+      CALL (img_studies) {{
+        UNWIND CASE WHEN size(img_studies) = 0 THEN [null] ELSE img_studies END AS ist
+        OPTIONAL MATCH (ist)<-[r_is_hs:HAS_STUDY]-(is_sp:Patient)-[r_is_spg:BELONGS_TO]->(is_spg:Group)
+        WHERE ist IS NOT NULL
+          AND (r_is_hs.Action IS NULL OR r_is_hs.Action <> 'DELETE')
+          AND (is_sp.Action IS NULL OR is_sp.Action <> 'DELETE')
+          AND (r_is_spg.Action IS NULL OR r_is_spg.Action <> 'DELETE')
+          AND (is_spg.Action IS NULL OR is_spg.Action <> 'DELETE')
+          AND coalesce(is_spg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT is_spg.id) WHERE gid IS NOT NULL] AS is_st_pat_gids
+      }}
+      CALL (img) {{
+        OPTIONAL MATCH (img)-[r_ifp:SUBJECT]->(ifp:FHIR_Patient)
+                       <-[r_isa:SAME_AS]-(ip:Patient)-[r_ipg:BELONGS_TO]->(ipg:Group)
+        WHERE img IS NOT NULL
+          AND (r_ifp.Action IS NULL OR r_ifp.Action <> 'DELETE')
+          AND (ifp.Action IS NULL OR ifp.Action <> 'DELETE')
+          AND (r_isa.Action IS NULL OR r_isa.Action <> 'DELETE')
+          AND (ip.Action IS NULL OR ip.Action <> 'DELETE')
+          AND (r_ipg.Action IS NULL OR r_ipg.Action <> 'DELETE')
+          AND (ipg.Action IS NULL OR ipg.Action <> 'DELETE')
+          AND coalesce(ipg.is_active, true) = true
+        RETURN [gid IN collect(DISTINCT ipg.id) WHERE gid IS NOT NULL] AS is_pat_gids
+      }}
       RETURN [x IN collect(CASE WHEN img IS NOT NULL THEN {{
           props: properties(img),
           link_path: link_path,
           enc_props: properties(enc),
           enc_owning_group_ids: enc_owning,
-          enc_fallback_group_ids: ep_gids + is_s_gids,
-          study_group_ids: is_s_gids + all_study_group_ids,
-          patient_group_ids: ep_gids + all_patient_group_ids
+          enc_fallback_group_ids: CASE
+            WHEN size(is_s_gids) > 0 THEN is_s_gids
+            ELSE ep_gids + is_st_pat_gids + is_pat_gids
+          END,
+          study_group_ids: is_s_gids,
+          patient_group_ids: ep_gids + is_st_pat_gids + is_pat_gids
       }} END) WHERE x IS NOT NULL] AS is_hits
     }}
-    RETURN matched_dicom_patient_exists,
+    RETURN matched_patients,
            matched_studies_out AS matched_studies,
            sr_hits,
            is_hits
