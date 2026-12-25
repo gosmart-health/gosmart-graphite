@@ -10,6 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Please be aware that this product is still in active development with
 > rapid development iterations and frequent breaking changes.
 
+## [0.1.4] - 2026-12-25
+
+### Added
+
+- **FHIR Encounter Clinical Context & ServiceRequest Locator**: Exposed REST endpoints (`/fhir/service-requests/locate`, `/fhir/encounters/{encounter_id}/context`) and MCP tools (`locate_imaging_order`, `get_encounter_clinical_context`) backed by a configurable in-memory TTL cache, along with FHIR context models (`model/fhir/context.py`), short coding/codeable-concept formatting helpers (`model/fhir/macros.py`), and audit actions (`FHIR_ENCOUNTER_CONTEXT_ACCESSED`, `FHIR_SERVICE_REQUEST_LOCATED`).
+- **DICOMweb (PS 3.18) Conformance Documentation**: Added Section 4 to `docs/zensical/docs/configuration/dicom-conformance-statement.md` covering QIDO-RS, WADO-RS (Part-10 and rendered), WADO-URI, STOW-RS, and security/ReBAC/audit logging.
+
+### Changed
+
+- **Admin-Only `execute_cypher` MCP Tool**: Restricted the `execute_cypher` MCP tool to admin roles.
+- **Group-Scoped Accession System & Cache Invalidation**: Passed group-scoped `accession_system` in `FhirActor` and invalidated the encounter context cache on graph/FHIR updates.
+
+### Fixed
+
+- **FHIR HTML Attachment Sanitization**: Sanitized `text/html` `DiagnosticReport` attachments in `fhir_service.py` using a strict tag, attribute, and URL allowlist.
+- **Per-Resource Group Access Enforcement**: Scoped group-based access checks per patient, study, `ServiceRequest`, and `ImagingStudy` in `locate_imaging_order`.
+- **Encounter Context Cache Audit & Invalidation**: Emitted `FHIR_ENCOUNTER_CONTEXT_ACCESSED` audit events on encounter context cache hits (`200` and `403`) and ensured encounter cache invalidation on FHIR graph/link mutations.
+
 ## [0.1.3] - 2026-12-21
 
 ### Added
