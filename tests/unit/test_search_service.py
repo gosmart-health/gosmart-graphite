@@ -340,3 +340,56 @@ def test_search_sync_wrapper_and_validation() -> None:
         svc.search("sync query", max_alternates=-1)
     with pytest.raises(ValueError):
         SearchService(embed_concurrency=0)
+
+
+@pytest.mark.anyio
+async def test_search_async_accessible_group_ids_rebac_semantics() -> None:
+    # 1. Explicit empty list fails closed without touching Neo4j, LLM expansion, or embedder
+    mock_client_empty, calls_empty = _make_async_client([])
+    mock_qe = MagicMock()
+    mock_qe.expand_query_async = AsyncMock(return_value=[])
+    mock_emb = _make_stub_embedder({"pneumonia": [1.0, 0.0]})
+    svc_empty = SearchService(embedding_service=mock_emb, query_expansion_service=mock_qe, client=mock_client_empty)
+    assert await svc_empty.search_async("pneumonia", accessible_group_ids=[]) == []
+    assert await svc_empty.search_async("pneumonia", accessible_group_ids=["   "]) == []
+    assert calls_empty == []
+    mock_qe.expand_query_async.assert_not_awaited()
+    mock_emb.embed_text_async.assert_not_awaited()
+
+    # 2. Multi-group accessible_group_ids without group_id uses permitted group Cypher preamble
+    cypher_multi = _build_fulltext_candidate_cypher(
+        has_group_filter=True,
+        has_group_id=False,
+        has_accessible_groups=True,
+        has_test_id=False,
+        max_group_depth=4,
+    )
+    assert "acc_grp.id IN $accessible_group_ids" in cypher_multi
+    assert "$group_id" not in cypher_multi
+
+    # 3. Intersection when both group_id and accessible_group_ids are supplied
+    cypher_both = _build_fulltext_candidate_cypher(
+        has_group_filter=True,
+        has_group_id=True,
+        has_accessible_groups=True,
+        has_test_id=True,
+        max_group_depth=4,
+    )
+    assert "requested_group_ids" in cypher_both
+    assert "permitted_group_ids" in cypher_both
+    assert "WHERE gid IN permitted_group_ids" in cypher_both
+
+    # 4. Runtime call forwards deduplicated accessible_group_ids and upward_rel_types
+    candidates = [_sample_candidate(node_id="dr-rebac", text="Clear lungs.")]
+    mock_client, calls = _make_async_client([candidates])
+    mock_emb_ok = _make_stub_embedder({"clear": [1.0, 0.0], "Clear lungs.": [1.0, 0.0]})
+    svc = SearchService(embedding_service=mock_emb_ok, query_expansion_service=mock_qe, client=mock_client)
+    res = await svc.search_async(
+        "clear",
+        group_id="grp-a",
+        accessible_group_ids=["grp-a", " grp-b ", "grp-a"],
+    )
+    assert [r.node_id for r in res] == ["dr-rebac"]
+    assert calls[0][1]["group_id"] == "grp-a"
+    assert calls[0][1]["accessible_group_ids"] == ["grp-a", "grp-b"]
+    assert calls[0][1]["upward_rel_types"]
