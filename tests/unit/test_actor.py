@@ -11,8 +11,8 @@ from gosmart_graphite.model.actor_message import (
     DicomAssociationReleasedMessage,
     DicomIngestionMessage,
     DicomMockIngestionMessage,
-    EmbeddingMethod,
     FhirIngestionMessage,
+    TextIndexMethod,
 )
 from gosmart_graphite.model.audit import AuditAction
 from gosmart_graphite.model.auth import GroupNode
@@ -942,8 +942,8 @@ def test_fhir_actor_logs_error_and_continues_when_group_missing_or_inactive(link
         actor.stop()
 
 
-def test_fhir_actor_notifies_embedding_actor_after_registration_and_group_link():
-    """Verify FhirActor dispatches DiagnosticReports to EmbeddingActor as the final step."""
+def test_fhir_actor_notifies_text_index_actor_after_registration_and_group_link():
+    """Verify FhirActor dispatches DiagnosticReports to TextIndexActor as the final step."""
     from fhir.resources.R4B.diagnosticreport import DiagnosticReport
     from fhir.resources.R4B.encounter import Encounter
 
@@ -1019,7 +1019,7 @@ def test_fhir_actor_notifies_embedding_actor_after_registration_and_group_link()
     actor = FhirActor.start(fhir_service=mock_fhir)
     try:
         with patch(
-            "gosmart_graphite.actor.fhir_actor.notify_embedding",
+            "gosmart_graphite.actor.fhir_actor.notify_text_index",
             side_effect=_fake_notify,
         ) as mock_notify:
             res = actor.ask(
@@ -1043,7 +1043,7 @@ def test_fhir_actor_notifies_embedding_actor_after_registration_and_group_link()
         assert first_call.kwargs == {
             "group_id": "grp_emb_1",
             "test_id": "t_fhir_emb_order",
-            "method": EmbeddingMethod.DIAGNOSTIC_REPORT,
+            "method": TextIndexMethod.DIAGNOSTIC_REPORT,
             "acted_by": "tester",
         }
         second_call = mock_notify.call_args_list[1]
@@ -1052,8 +1052,8 @@ def test_fhir_actor_notifies_embedding_actor_after_registration_and_group_link()
         actor.stop()
 
 
-def test_fhir_actor_skips_embedding_when_no_diagnostic_reports_and_survives_notify_error():
-    """Verify FhirActor does not notify when no reports exist and succeeds even if notify_embedding raises."""
+def test_fhir_actor_skips_text_index_when_no_diagnostic_reports_and_survives_notify_error():
+    """Verify FhirActor does not notify when no reports exist and succeeds even if notify_text_index raises."""
     from fhir.resources.R4B.diagnosticreport import DiagnosticReport
     from fhir.resources.R4B.encounter import Encounter
 
@@ -1088,11 +1088,11 @@ def test_fhir_actor_skips_embedding_when_no_diagnostic_reports_and_survives_noti
 
     actor = FhirActor.start(fhir_service=mock_fhir)
     try:
-        # 1. No diagnostic reports -> notify_embedding not invoked
+        # 1. No diagnostic reports -> notify_text_index not invoked
         mock_fhir.fetch_relevant_resources_of_study = AsyncMock(
             return_value=EncRelevantResources(encounter=enc, diagnostic_reports=[])
         )
-        with patch("gosmart_graphite.actor.fhir_actor.notify_embedding") as mock_notify:
+        with patch("gosmart_graphite.actor.fhir_actor.notify_text_index") as mock_notify:
             res_empty = actor.ask(
                 FhirIngestionMessage(patient_id="PT-1", study_uid="1.2.840.5000", group_id="grp_1"),
                 timeout=3.0,
@@ -1100,12 +1100,15 @@ def test_fhir_actor_skips_embedding_when_no_diagnostic_reports_and_survives_noti
         assert res_empty["success"] is True
         mock_notify.assert_not_called()
 
-        # 2. notify_embedding raises -> FhirActor logs error and still completes with SUCCESS
+        # 2. notify_text_index raises -> FhirActor logs error and still completes with SUCCESS
         mock_fhir.fetch_relevant_resources_of_study = AsyncMock(
             return_value=EncRelevantResources(encounter=enc, diagnostic_reports=[dr])
         )
         with (
-            patch("gosmart_graphite.actor.fhir_actor.notify_embedding", side_effect=RuntimeError("embed queue error")),
+            patch(
+                "gosmart_graphite.actor.fhir_actor.notify_text_index",
+                side_effect=RuntimeError("index queue error"),
+            ),
             patch("gosmart_graphite.actor.fhir_actor.logger") as mock_logger,
         ):
             res_err = actor.ask(
@@ -1115,7 +1118,7 @@ def test_fhir_actor_skips_embedding_when_no_diagnostic_reports_and_survives_noti
         assert res_err["success"] is True
         assert res_err["status"] == "SUCCESS"
         assert any(
-            call.args and call.args[0] == "fhir_actor_embedding_notify_failed"
+            call.args and call.args[0] == "fhir_actor_text_index_notify_failed"
             for call in mock_logger.error.call_args_list
         )
     finally:

@@ -29,7 +29,7 @@ def test_schema_manifest_matches_committed_cypher_files() -> None:
         "config_schema.cypher",
         "dicom_schema.cypher",
         "fhir_schema.cypher",
-        "embedding_schema.cypher",
+        "search_schema.cypher",
         "migration_schema.cypher",
     )
     committed_files = sorted(p.name for p in _DB_DIR.glob("*.cypher"))
@@ -37,8 +37,8 @@ def test_schema_manifest_matches_committed_cypher_files() -> None:
     for filename in SCHEMA_SCRIPT_FILES:
         assert (_DB_DIR / filename).is_file()
 
-    # embedding_schema.cypher defines Embedding constraints, indexes, and 768-dim cosine vector index
-    assert (_DB_DIR / "embedding_schema.cypher").read_text(encoding="utf-8").strip() != ""
+    # search_schema.cypher defines SearchDocument constraints, indexes, and Lucene full-text index
+    assert (_DB_DIR / "search_schema.cypher").read_text(encoding="utf-8").strip() != ""
 
 
 def test_load_schema_statements_complete_coverage_and_ordering() -> None:
@@ -52,7 +52,7 @@ def test_load_schema_statements_complete_coverage_and_ordering() -> None:
     assert len(by_file["config_schema.cypher"]) == 12
     assert len(by_file["dicom_schema.cypher"]) == 12
     assert by_file["fhir_schema.cypher"] == list(FHIR_ALL_SCHEMA_DDL)
-    assert len(by_file["embedding_schema.cypher"]) == 7
+    assert len(by_file["search_schema.cypher"]) == 6
 
     # Spot-check domain placement
     assert any("FOR (g:Group) REQUIRE g.code IS UNIQUE" in s for s in by_file["system_schema.cypher"])
@@ -63,19 +63,18 @@ def test_load_schema_statements_complete_coverage_and_ordering() -> None:
     assert any("FOR (i:Instance) REQUIRE i.sop_instance_uid IS UNIQUE" in s for s in by_file["dicom_schema.cypher"])
     assert any("FOR ()-[r:HAS_REPRESENTATION]-() REQUIRE r.id IS UNIQUE" in s for s in by_file["dicom_schema.cypher"])
     assert any("FOR ()-[r:HAS_REPRESENTATION]-() ON (r.transform_key)" in s for s in by_file["dicom_schema.cypher"])
-    assert any("FOR (e:Embedding) REQUIRE e.id IS UNIQUE" in s for s in by_file["embedding_schema.cypher"])
-    assert any("FOR (e:Embedding) ON (e.test_id)" in s for s in by_file["embedding_schema.cypher"])
-    assert any("FOR (e:Embedding) ON (e.modelTag)" in s for s in by_file["embedding_schema.cypher"])
-    assert any("FOR (e:Embedding) ON (e.targetFieldTag)" in s for s in by_file["embedding_schema.cypher"])
-    assert any("FOR ()-[r:EMBEDS]-() ON (r.id)" in s for s in by_file["embedding_schema.cypher"])
-    assert any("FOR ()-[r:NOT_EMBEDS]-() ON (r.id)" in s for s in by_file["embedding_schema.cypher"])
+    assert any("FOR (d:SearchDocument) REQUIRE d.id IS UNIQUE" in s for s in by_file["search_schema.cypher"])
+    assert any("FOR (d:SearchDocument) ON (d.test_id)" in s for s in by_file["search_schema.cypher"])
+    assert any("FOR (d:SearchDocument) ON (d.targetFieldTag)" in s for s in by_file["search_schema.cypher"])
+    assert any("FOR ()-[r:HAS_TEXT]-() ON (r.id)" in s for s in by_file["search_schema.cypher"])
+    assert any("FOR ()-[r:NOT_HAS_TEXT]-() ON (r.id)" in s for s in by_file["search_schema.cypher"])
     assert any(
-        "CREATE VECTOR INDEX embedding_vector_idx IF NOT EXISTS" in s
-        and "FOR (e:Embedding)" in s
-        and "ON (e.vector)" in s
-        and "`vector.dimensions`: 768" in s
-        and "`vector.similarity_function`: 'cosine'" in s
-        for s in by_file["embedding_schema.cypher"]
+        "CREATE FULLTEXT INDEX report_text_fulltext_idx IF NOT EXISTS" in s
+        and "FOR (d:SearchDocument)" in s
+        and "ON EACH [d.text]" in s
+        and "`fulltext.analyzer`: 'standard-no-stop-words'" in s
+        and "`fulltext.eventually_consistent`: false" in s
+        for s in by_file["search_schema.cypher"]
     )
 
 

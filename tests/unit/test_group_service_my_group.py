@@ -58,17 +58,20 @@ def test_group_alias_and_curated_upward_relation_types() -> None:
 
 def test_build_my_group_query_depth_and_guards() -> None:
     q_default = _build_my_group_query()
-    assert "*0..8]-(g:Group)" in q_default
+    assert q_default.count("CALL (found, frontier, visited)") == 8
+    assert "depth: 8" in q_default
     assert "NOT 'System' IN labels(n)" in q_default
-    assert "NOT type(r) STARTS WITH 'NOT_'" in q_default
-    assert "ORDER BY depth ASC" in q_default
+    assert "NOT type(rel) STARTS WITH 'NOT_'" in q_default
+    assert "ORDER BY depth ASC, pri ASC, g.code ASC, g.id ASC" in q_default
     assert "LIMIT 1" in q_default
 
     q_custom = _build_my_group_query(max_depth=4)
-    assert "*0..4]-(g:Group)" in q_custom
+    assert q_custom.count("CALL (found, frontier, visited)") == 4
+    assert "depth: 4" in q_custom
 
     q_zero = _build_my_group_query(max_depth=0)
-    assert "*0..0]-(g:Group)" in q_zero
+    assert q_zero.count("CALL (found, frontier, visited)") == 0
+    assert "depth: 0" in q_zero
 
     with pytest.raises(ValueError, match="non-negative integer"):
         _build_my_group_query(max_depth=-1)
@@ -146,7 +149,8 @@ async def test_my_group_async_returns_group_node_and_handles_empty() -> None:
     assert result.group_type == "FACILITY"
 
     called_query, called_params = mock_client.execute_query.call_args.args
-    assert "*0..6]-(g:Group)" in called_query
+    assert called_query.count("CALL (found, frontier, visited)") == 6
+    assert "depth: 6" in called_query
     assert called_params == {"node_id": "inst_node_999"}
 
 
@@ -195,7 +199,8 @@ def test_my_group_sync_returns_group_node_and_handles_errors() -> None:
     assert grp.code == "GOSMART_HEALTH"
     mock_session.run.assert_called_once()
     run_query = mock_session.run.call_args.args[0]
-    assert "*0..8]-(g:Group)" in run_query
+    assert run_query.count("CALL (found, frontier, visited)") == 8
+    assert "depth: 8" in run_query
     assert mock_session.run.call_args.kwargs == {"node_id": "fhir_cfg_001"}
 
     # 3b. Empty sync result respects return_lost_and_found_group flag and logs decision

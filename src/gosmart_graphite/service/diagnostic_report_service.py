@@ -1,4 +1,3 @@
-import asyncio
 import base64
 import re
 from typing import Any, LiteralString, Optional, Tuple
@@ -9,56 +8,46 @@ from pydantic import BaseModel, Field, ValidationError
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.db.neo4j import Neo4jClient, neo4j_client
 from gosmart_graphite.model import Group, Result
-from gosmart_graphite.model.embedding import (
-    DEFAULT_EMBEDDING_VECTOR_DIMENSIONS,
-    DiagnosticReportFieldTag,
-    Embedding,
-    EmbedsRelation,
-)
 from gosmart_graphite.model.fhir import DiagnosticReportNode, EncounterNode
-from gosmart_graphite.model.llm_config import LLM_Config
 from gosmart_graphite.model.result import (
     STATUS_BAD_DATA,
     STATUS_INTERNAL_ERROR,
     STATUS_OK,
 )
-from gosmart_graphite.service.embedding_service import DEFAULT_EMBEDDING_TAG, EmbeddingService
+from gosmart_graphite.model.search_document import (
+    DiagnosticReportFieldTag,
+    HasTextRelation,
+    SearchDocument,
+)
 from gosmart_graphite.service.group_service import GroupService
-from gosmart_graphite.service.llm_config_service import LLMConfigService
 
-logger = get_logger("gosmart_gs.dianostic_report_service")
+logger = get_logger("gosmart_gs.diagnostic_report_service")
 
-_UPSERT_REPORT_EMBEDDINGS_CYPHER: LiteralString = """
+_UPSERT_REPORT_TEXTS_CYPHER: LiteralString = """
 MATCH (dr:DiagnosticReport {id: $target_id})
 WHERE dr.Action IS NULL OR dr.Action <> 'DELETE'
 WITH dr
 UNWIND $items AS item
-MERGE (e:Embedding {id: item.emb.id})
+MERGE (d:SearchDocument {id: item.doc.id})
 ON CREATE SET
-    e.modelTag = item.emb.modelTag,
-    e.size = item.emb.size,
-    e.vector = item.emb.vector,
-    e.text = item.emb.text,
-    e.targetFieldTag = item.emb.targetFieldTag,
-    e.test_id = item.emb.test_id,
-    e.Action = 'CREATE',
-    e.ActedAt = datetime({timezone: 'UTC'}),
-    e.ActedBy = $acted_by,
-    e.CreatedAt = datetime({timezone: 'UTC'}),
-    e.ExpiresAt = CASE WHEN item.emb.ExpiresAt IS NOT NULL THEN datetime(item.emb.ExpiresAt) ELSE null END
+    d.text = item.doc.text,
+    d.targetFieldTag = item.doc.targetFieldTag,
+    d.test_id = item.doc.test_id,
+    d.Action = 'CREATE',
+    d.ActedAt = datetime({timezone: 'UTC'}),
+    d.ActedBy = $acted_by,
+    d.CreatedAt = datetime({timezone: 'UTC'}),
+    d.ExpiresAt = CASE WHEN item.doc.ExpiresAt IS NOT NULL THEN datetime(item.doc.ExpiresAt) ELSE null END
 ON MATCH SET
-    e.modelTag = item.emb.modelTag,
-    e.size = item.emb.size,
-    e.vector = item.emb.vector,
-    e.text = item.emb.text,
-    e.targetFieldTag = item.emb.targetFieldTag,
-    e.test_id = coalesce(item.emb.test_id, e.test_id),
-    e.Action = 'UPDATE',
-    e.ActedAt = datetime({timezone: 'UTC'}),
-    e.ActedBy = $acted_by,
-    e.UpdatedAt = datetime({timezone: 'UTC'}),
-    e.ExpiresAt = CASE WHEN item.emb.ExpiresAt IS NOT NULL THEN datetime(item.emb.ExpiresAt) ELSE e.ExpiresAt END
-MERGE (e)-[r:EMBEDS {id: item.rel.id}]->(dr)
+    d.text = item.doc.text,
+    d.targetFieldTag = item.doc.targetFieldTag,
+    d.test_id = coalesce(item.doc.test_id, d.test_id),
+    d.Action = 'UPDATE',
+    d.ActedAt = datetime({timezone: 'UTC'}),
+    d.ActedBy = $acted_by,
+    d.UpdatedAt = datetime({timezone: 'UTC'}),
+    d.ExpiresAt = CASE WHEN item.doc.ExpiresAt IS NOT NULL THEN datetime(item.doc.ExpiresAt) ELSE d.ExpiresAt END
+MERGE (dr)-[r:HAS_TEXT {id: item.rel.id}]->(d)
 ON CREATE SET
     r.aspect = item.rel.aspect,
     r.test_id = item.rel.test_id,
@@ -75,7 +64,7 @@ ON MATCH SET
     r.ActedBy = $acted_by,
     r.UpdatedAt = datetime({timezone: 'UTC'}),
     r.ExpiresAt = CASE WHEN item.rel.ExpiresAt IS NOT NULL THEN datetime(item.rel.ExpiresAt) ELSE r.ExpiresAt END
-RETURN e.id AS embedding_id, r.id AS relation_id, e.Action AS action
+RETURN d.id AS document_id, r.id AS relation_id, d.Action AS action
 """
 
 
@@ -83,25 +72,20 @@ class ReportTexts(BaseModel):
     report: DiagnosticReport
     group_context: Optional[Group] = Field(default=None)
     hasText: bool = Field(default=False)
-    llm_config: Optional[LLM_Config] = Field(default=None, description="LLM configuration for embedding generation")
     findings: str = Field(default="")
     conclusion: str = Field(default="")
-    embedding_findings: list[float] = Field(default_factory=list)
-    embedding_conclusion: list[float] = Field(default_factory=list)
 
 
 class DiagnosticReportService:
+    """Parses FHIR R4B DiagnosticReports and indexes their text sections as :SearchDocument nodes."""
+
     def __init__(
         self,
         group_service: Optional[GroupService] = None,
-        llm_config_service: Optional[LLMConfigService] = None,
-        embedding_service: Optional[EmbeddingService] = None,
         client: Optional[Neo4jClient] = None,
     ) -> None:
         self.client = client or neo4j_client
         self.group_service = group_service or GroupService(client=self.client)
-        self.llm_config_service = llm_config_service or LLMConfigService(client=self.client)
-        self.embedding_service = embedding_service or EmbeddingService(llm_config_service=self.llm_config_service)
 
     @staticmethod
     def _detect_attachment_type(base64_data: str) -> Tuple[str, str]:
@@ -218,10 +202,6 @@ class DiagnosticReportService:
         matched_any_heading = False
 
         if text.strip():
-            # Headings start on their own line and are either followed by a
-            # colon (with optional content on the same line) or stand alone
-            # on the line. This avoids mistaking prose such as "Findings were
-            # unremarkable." for a section heading.
             heading_re = re.compile(
                 r"(?im)^[ \t]*(?P<kind>"
                 + "|".join(findings_heading + conclusion_heading)
@@ -236,7 +216,6 @@ class DiagnosticReportService:
             matches = list(heading_re.finditer(text))
             matched_any_heading = bool(matches)
             for index, match in enumerate(matches):
-                # Section body runs until the next heading or end of text.
                 body_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
                 body = text[match.end() : body_end].strip()
                 kind = match.group("kind")
@@ -249,20 +228,15 @@ class DiagnosticReportService:
             if not conclusion:
                 conclusion = "\n".join(part for part in conclusion_parts if part).strip()
 
-        # No recognizable sections and no conclusion: treat the entire
-        # presentation text as the conclusion.
         if not matched_any_heading and not conclusion:
             conclusion = text.strip()
 
         return ReportTexts(
             report=report_text.report,
             group_context=report_text.group_context,
-            llm_config=report_text.llm_config,
             hasText=bool(text.strip() or conclusion),
             findings=findings,
             conclusion=conclusion,
-            embedding_findings=[],
-            embedding_conclusion=[],
         )
 
     @staticmethod
@@ -324,26 +298,18 @@ class DiagnosticReportService:
         )
         return fallback
 
-    def config_ensure(
+    def ensure_group_context(
         self,
         report_texts: ReportTexts,
         *,
-        tag: str = DEFAULT_EMBEDDING_TAG,
         test_id: Optional[str] = None,
     ) -> Result[ReportTexts]:
-        """Ensure report_texts has both group_context and llm_config populated.
+        """Ensure report_texts has group_context populated without any LLM_Config lookup.
 
-        Resolves ``group_context`` first (via the persisted ``DiagnosticReport`` node or
-        its referenced ``Encounter`` node, falling back to ``LostAndFound``), then
-        resolves ``llm_config`` for ``tag`` (default ``DEFAULT_EMBEDDING_TAG``) upward
-        from ``group_context.id`` with ``'GoSmart Health'`` fallback.
+        Resolves ``group_context`` via the persisted ``DiagnosticReport`` node or its
+        referenced ``Encounter`` node, falling back to ``LostAndFound``.
         """
-
-        effective_test_id = (
-            test_id
-            or (report_texts.group_context.test_id if report_texts.group_context else None)
-            or (report_texts.llm_config.test_id if report_texts.llm_config else None)
-        )
+        effective_test_id = test_id or (report_texts.group_context.test_id if report_texts.group_context else None)
 
         if report_texts.group_context is None:
             try:
@@ -363,61 +329,16 @@ class DiagnosticReportService:
                     message=f"Failed to resolve Group context for DiagnosticReport: {exc}",
                 )
 
-        if report_texts.llm_config is None:
-            group_id = report_texts.group_context.id if report_texts.group_context else None
-            try:
-                resolved_llm = self.llm_config_service.resolve_config_for_group_sync(
-                    tag=tag,
-                    group_id=group_id,
-                    test_id=effective_test_id,
-                )
-            except Exception as exc:
-                logger.error(
-                    "diagnostic_report_llm_config_resolution_failed",
-                    diagnostic_report_id=getattr(report_texts.report, "id", None),
-                    group_id=group_id,
-                    tag=tag,
-                    error=str(exc),
-                    exc_info=True,
-                )
-                return Result[ReportTexts](
-                    status=STATUS_INTERNAL_ERROR,
-                    message=f"Failed to resolve LLM_Config for tag '{tag}' and group '{group_id}': {exc}",
-                )
-
-            if resolved_llm is None:
-                logger.error(
-                    "diagnostic_report_llm_config_not_found",
-                    diagnostic_report_id=getattr(report_texts.report, "id", None),
-                    group_id=group_id,
-                    tag=tag,
-                )
-                return Result[ReportTexts](
-                    status=STATUS_BAD_DATA,
-                    message=f"No active LLM_Config found for tag '{tag}' (group_id='{group_id}')",
-                )
-
-            report_texts.llm_config = resolved_llm
-
-        return Result[ReportTexts](status=STATUS_OK, message="Configuration ensured", value=report_texts)
+        return Result[ReportTexts](status=STATUS_OK, message="Group context ensured", value=report_texts)
 
     def parse_diagnostic_report(
         self,
         diagnostic_report: DiagnosticReport,
         group_context: Optional[Group] = None,
-        llm_config: Optional[LLM_Config] = None,
     ) -> ReportTexts:
-        """
-        Parses a DiagnosticReport object into a ReportTexts object.
-        """
-        result = ReportTexts(report=diagnostic_report, group_context=group_context, llm_config=llm_config)
-        # Find if presentedForm element is present, if present iterate until
-        # we hit a parsable text
+        """Parses a DiagnosticReport object into a ReportTexts object."""
+        result = ReportTexts(report=diagnostic_report, group_context=group_context)
         for presented_form in diagnostic_report.presentedForm or []:
-            # We do not rely on the encoding we will self determine
-            # the content. fhir.resources decodes base64Binary into raw
-            # bytes; re-encode to keep the base64-string contract of
-            # _detect_attachment_type.
             raw_data = presented_form.data
             if isinstance(raw_data, (bytes, bytearray)):
                 raw_data = base64.b64encode(raw_data).decode("ascii")
@@ -428,132 +349,24 @@ class DiagnosticReportService:
                 logger.warning(
                     f"Failed to decode base64 payload as text: {content_type} DiagnosticReport/{diagnostic_report.id}"
                 )
-        # No parsable presentation text; sections are still derived from the
-        # structured report elements (e.g. conclusion) when available.
         return self._extract_sections(result, "")
 
-    async def compute_embeddings(
+    def register_report_texts(
         self,
         report_texts: ReportTexts,
         *,
-        tag: str = DEFAULT_EMBEDDING_TAG,
-        test_id: Optional[str] = None,
-    ) -> Result[ReportTexts]:
-        """Compute L2-normalized findings and conclusion embeddings for a ReportTexts object.
-
-        Ensures ``group_context`` and ``llm_config`` are resolved first via
-        :meth:`config_ensure`. Non-empty ``findings`` and ``conclusion`` strings
-        are embedded concurrently with :meth:`EmbeddingService.embed_text_async`;
-        empty or whitespace-only strings produce empty (0-element) vectors.
-        """
-        result = Result[ReportTexts](value=report_texts)
-        cfg_result = self.config_ensure(report_texts, tag=tag, test_id=test_id)
-        if cfg_result.status != STATUS_OK:
-            result.status = cfg_result.status
-            result.message = cfg_result.message
-            return result
-
-        findings_text = (report_texts.findings or "").strip()
-        conclusion_text = (report_texts.conclusion or "").strip()
-
-        if not findings_text and not conclusion_text:
-            report_texts.embedding_findings = []
-            report_texts.embedding_conclusion = []
-            result.status = STATUS_OK
-            result.message = "Vector embeddings Computed"
-            return result
-
-        group_id = report_texts.group_context.id if report_texts.group_context else None
-        effective_test_id = (
-            test_id
-            or (report_texts.group_context.test_id if report_texts.group_context else None)
-            or (report_texts.llm_config.test_id if report_texts.llm_config else None)
-        )
-
-        async def _embed(text: str) -> list[float]:
-            return await self.embedding_service.embed_text_async(
-                text,
-                is_query=False,
-                group_id=group_id,
-                tag=tag,
-                test_id=effective_test_id,
-                title="none",
-                llm_config=report_texts.llm_config,
-            )
-
-        try:
-            if findings_text and conclusion_text:
-                findings_vec, conclusion_vec = await asyncio.gather(
-                    _embed(findings_text),
-                    _embed(conclusion_text),
-                )
-            elif findings_text:
-                findings_vec = await _embed(findings_text)
-                conclusion_vec = []
-            else:
-                findings_vec = []
-                conclusion_vec = await _embed(conclusion_text)
-        except ValueError as exc:
-            report_texts.embedding_findings = []
-            report_texts.embedding_conclusion = []
-            logger.error(
-                "diagnostic_report_embedding_bad_data",
-                diagnostic_report_id=getattr(report_texts.report, "id", None),
-                group_id=group_id,
-                tag=tag,
-                error=str(exc),
-            )
-            result.status = STATUS_BAD_DATA
-            result.message = f"Failed to compute vector embeddings: {exc}"
-            return result
-        except Exception as exc:
-            report_texts.embedding_findings = []
-            report_texts.embedding_conclusion = []
-            logger.error(
-                "diagnostic_report_embedding_failed",
-                diagnostic_report_id=getattr(report_texts.report, "id", None),
-                group_id=group_id,
-                tag=tag,
-                error=str(exc),
-                exc_info=True,
-            )
-            result.status = STATUS_INTERNAL_ERROR
-            result.message = f"Failed to compute vector embeddings: {exc}"
-            return result
-
-        report_texts.embedding_findings = findings_vec
-        report_texts.embedding_conclusion = conclusion_vec
-        result.status = STATUS_OK
-        result.message = "Vector embeddings Computed"
-        return result
-
-    def graph_register(
-        self,
-        report_texts: ReportTexts,
-        *,
-        tag: str = DEFAULT_EMBEDDING_TAG,
         test_id: Optional[str] = None,
         acted_by: str = "diagnostic_report_service",
-    ) -> Result[list[Embedding]]:
-        """Idempotently register computed vector embeddings for a DiagnosticReport in Neo4j.
+    ) -> Result[list[SearchDocument]]:
+        """Idempotently register parsed DiagnosticReport text sections as :SearchDocument nodes in Neo4j.
 
-        Ensures ``group_context`` and ``llm_config`` via :meth:`config_ensure`,
-        validates the target persisted ``:DiagnosticReport`` node exists and is active,
-        and atomically upserts each non-empty ``:Embedding`` node along with its
-        ``(:Embedding)-[:EMBEDS {aspect}]->(:DiagnosticReport)`` relationship.
+        Validates that the target persisted ``:DiagnosticReport`` node exists and is active,
+        and atomically upserts each non-empty ``:SearchDocument`` node along with its
+        ``(:DiagnosticReport)-[:HAS_TEXT {aspect}]->(:SearchDocument)`` relationship so Neo4j
+        updates the Lucene full-text index immediately. No LLM_Config or embedding call is made.
         """
-        result = Result[list[Embedding]]()
-        cfg_result = self.config_ensure(report_texts, tag=tag, test_id=test_id)
-        if cfg_result.status != STATUS_OK:
-            result.status = cfg_result.status
-            result.message = cfg_result.message
-            return result
-
-        raw_test_id = (
-            test_id
-            or (report_texts.group_context.test_id if report_texts.group_context else None)
-            or (report_texts.llm_config.test_id if report_texts.llm_config else None)
-        )
+        result = Result[list[SearchDocument]]()
+        raw_test_id = test_id or (report_texts.group_context.test_id if report_texts.group_context else None)
         effective_test_id = raw_test_id.strip() if isinstance(raw_test_id, str) and raw_test_id.strip() else None
         effective_acted_by = acted_by.strip() if isinstance(acted_by, str) and acted_by.strip() else "system"
 
@@ -561,7 +374,7 @@ class DiagnosticReportService:
         clean_report_id = report_id.strip() if isinstance(report_id, str) else ""
         if not clean_report_id:
             result.status = STATUS_BAD_DATA
-            result.message = "DiagnosticReport.id is required to register vector embeddings in Neo4j"
+            result.message = "DiagnosticReport.id is required to register search documents in Neo4j"
             return result
 
         target_node_id = DiagnosticReportNode(
@@ -570,89 +383,58 @@ class DiagnosticReportService:
             test_id=effective_test_id,
         ).id
 
-        model_tag = report_texts.llm_config.tag if report_texts.llm_config else tag
+        sections: list[tuple[DiagnosticReportFieldTag, str]] = []
+        findings_text = (report_texts.findings or "").strip()
+        conclusion_text = (report_texts.conclusion or "").strip()
+        if findings_text:
+            sections.append((DiagnosticReportFieldTag.FINDINGS, findings_text))
+        if conclusion_text:
+            sections.append((DiagnosticReportFieldTag.CONCLUSION, conclusion_text))
 
-        section_vectors: list[tuple[DiagnosticReportFieldTag, list[float], str]] = []
-        if report_texts.embedding_findings:
-            section_vectors.append(
-                (
-                    DiagnosticReportFieldTag.FINDINGS,
-                    report_texts.embedding_findings,
-                    report_texts.findings or "",
-                )
-            )
-        if report_texts.embedding_conclusion:
-            section_vectors.append(
-                (
-                    DiagnosticReportFieldTag.CONCLUSION,
-                    report_texts.embedding_conclusion,
-                    report_texts.conclusion or "",
-                )
-            )
-
-        if not section_vectors:
-            has_text = bool((report_texts.findings or "").strip() or (report_texts.conclusion or "").strip())
-            if has_text:
-                result.status = STATUS_BAD_DATA
-                result.message = "No computed vector embeddings available to register; run compute_embeddings first"
-                return result
+        if not sections:
             result.status = STATUS_OK
-            result.message = "No vector embeddings to register"
+            result.message = "No report text sections to index"
             result.value = []
             return result
 
-        embeddings: list[Embedding] = []
+        documents: list[SearchDocument] = []
         tx_items: list[dict[str, Any]] = []
         try:
-            for field_tag, vec, source_text in section_vectors:
-                emb = Embedding(
+            for field_tag, source_text in sections:
+                doc = SearchDocument(
                     target_node_id=target_node_id,
-                    modelTag=model_tag,
-                    size=len(vec),
-                    vector=vec,
                     text=source_text,
                     targetFieldTag=str(field_tag),
                     test_id=effective_test_id,
                     ActedBy=effective_acted_by,
                 )
-                if emb.size != DEFAULT_EMBEDDING_VECTOR_DIMENSIONS:
-                    logger.warning(
-                        "diagnostic_report_embedding_dimension_mismatch",
-                        diagnostic_report_id=clean_report_id,
-                        target_node_id=target_node_id,
-                        field_tag=str(field_tag),
-                        model_tag=model_tag,
-                        vector_size=emb.size,
-                        index_dimensions=DEFAULT_EMBEDDING_VECTOR_DIMENSIONS,
-                    )
-                rel = EmbedsRelation(
-                    start_node_id=emb.id,
-                    end_node_id=target_node_id,
+                rel = HasTextRelation(
+                    start_node_id=target_node_id,
+                    end_node_id=doc.id,
                     aspect=str(field_tag),
                     test_id=effective_test_id,
                     ActedBy=effective_acted_by,
                 )
-                emb_props = emb.to_neo4j_properties()
+                doc_props = doc.to_neo4j_properties()
                 rel_props = rel.model_dump()
                 if rel.ExpiresAt is not None:
                     rel_props["ExpiresAt"] = rel.ExpiresAt.isoformat()
-                embeddings.append(emb)
-                tx_items.append({"emb": emb_props, "rel": rel_props})
+                documents.append(doc)
+                tx_items.append({"doc": doc_props, "rel": rel_props})
         except (ValidationError, ValueError) as exc:
             logger.error(
-                "diagnostic_report_embedding_model_validation_failed",
+                "diagnostic_report_text_model_validation_failed",
                 diagnostic_report_id=clean_report_id,
                 target_node_id=target_node_id,
-                model_tag=model_tag,
                 error=str(exc),
             )
             result.status = STATUS_BAD_DATA
-            result.message = f"Invalid embedding data for registration: {exc}"
+            result.message = f"Invalid search document data for registration: {exc}"
             return result
 
         def _tx(tx: Any) -> list[dict[str, Any]]:
             res = tx.run(
-                _UPSERT_REPORT_EMBEDDINGS_CYPHER,
+                _UPSERT_REPORT_TEXTS_CYPHER,
                 target_id=target_node_id,
                 items=tx_items,
                 acted_by=effective_acted_by,
@@ -663,15 +445,14 @@ class DiagnosticReportService:
             records = self.client.execute_write_tx_sync(_tx)
         except Exception as exc:
             logger.error(
-                "diagnostic_report_embedding_register_failed",
+                "diagnostic_report_text_register_failed",
                 diagnostic_report_id=clean_report_id,
                 target_node_id=target_node_id,
-                model_tag=model_tag,
                 error=str(exc),
                 exc_info=True,
             )
             result.status = STATUS_INTERNAL_ERROR
-            result.message = f"Failed to register vector embeddings in Neo4j: {exc}"
+            result.message = f"Failed to register search documents in Neo4j: {exc}"
             return result
 
         if not records:
@@ -689,14 +470,13 @@ class DiagnosticReportService:
             return result
 
         logger.info(
-            "diagnostic_report_embeddings_registered",
+            "diagnostic_report_texts_indexed",
             diagnostic_report_id=clean_report_id,
             target_node_id=target_node_id,
-            model_tag=model_tag,
             registered_count=len(records),
-            embedding_ids=[rec.get("embedding_id") for rec in records],
+            document_ids=[rec.get("document_id") for rec in records],
         )
         result.status = STATUS_OK
-        result.message = "Vector embeddings stored in the DB"
-        result.value = embeddings
+        result.message = "Search documents stored in the DB"
+        result.value = documents
         return result
