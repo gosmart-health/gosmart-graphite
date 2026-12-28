@@ -10,7 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Please be aware that this product is still in active development with
 > rapid development iterations and frequent breaking changes.
 
-## [Unreleased]
+## [0.1.5] - 2026-12-28
+
+### Added
+
+- **MCP `search_reports` Tool (#38)**: Exposed hybrid Lucene + LLM-expanded cosine reranking search via MCP (`service/mcp_service.py`), added multi-group ReBAC scoping (`accessible_group_ids`, fail-closed on `[]`, intersection with explicit `group_id`) to `SearchService`, restricted `include_deleted=True` to admin roles, added `AuditAction.REPORTS_SEARCHED`, and updated `execute_cypher` docstring and MCP docs.
+- **`SearchDocument` Backfill Script**: Added idempotent `scripts/backfill_search_documents.py` (with `--dry-run`, `--test-id`, and `--limit`) to index existing `:DiagnosticReport` nodes into `:SearchDocument` + `[:HAS_TEXT]`.
+
+### Changed
+
+- **Dependency Upgrades & Pinning**: Upgraded and pinned runtime dependencies in `pyproject.toml` / `uv.lock` (`cryptography 51.0.1`, `fastapi 0.170.1`, `fhir-resources 8.4.0`, `gcsfs 2026.12.0`, `genkit` / `genkit-google-genai` / `genkit-ollama 0.15.0`, `httpx 0.29.0`, `mcp 2.4.1`, `numpy 2.5.5`, `pydantic-settings 2.16.4`, `pykka 4.6.0`, `pyrefly 1.5.3`, `python-multipart 0.0.37`, `typer 0.30.3`, `uvicorn 0.58.0`).
 
 ### Changed (Breaking)
 

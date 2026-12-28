@@ -258,7 +258,84 @@ def _compute_lucene_limit(candidate_k: int, *, has_filters: bool) -> int:
     return candidate_k
 
 
-def _build_group_scope_preamble() -> str:
+def _build_group_scope_preamble(
+    *,
+    has_group_id: bool,
+    has_accessible_groups: bool,
+) -> str:
+    if has_group_id and has_accessible_groups:
+        return """
+    OPTIONAL MATCH (root_grp:Group {id: $group_id})
+    WHERE $include_deleted
+       OR ((root_grp.Action IS NULL OR root_grp.Action <> 'DELETE')
+           AND coalesce(root_grp.is_active, true) = true)
+    OPTIONAL MATCH sub_path = (sub_grp:Group)-[:BELONGS_TO*1..]->(root_grp)
+    WHERE root_grp IS NOT NULL
+      AND ALL(
+        n IN nodes(sub_path)
+        WHERE 'Group' IN labels(n)
+          AND ($include_deleted
+               OR ((n.Action IS NULL OR n.Action <> 'DELETE')
+                   AND coalesce(n.is_active, true) = true))
+      )
+      AND ALL(
+        gr IN relationships(sub_path)
+        WHERE NOT type(gr) STARTS WITH 'NOT_'
+          AND ($include_deleted OR gr.Action IS NULL OR gr.Action <> 'DELETE')
+      )
+    WITH root_grp, collect(DISTINCT sub_grp.id) AS sub_ids
+    WITH CASE
+      WHEN root_grp IS NULL THEN []
+      ELSE [root_grp.id] + sub_ids
+    END AS requested_group_ids
+    OPTIONAL MATCH (acc_grp:Group)
+    WHERE acc_grp.id IN $accessible_group_ids
+      AND ($include_deleted
+           OR ((acc_grp.Action IS NULL OR acc_grp.Action <> 'DELETE')
+               AND coalesce(acc_grp.is_active, true) = true))
+    OPTIONAL MATCH acc_sub_path = (acc_sub:Group)-[:BELONGS_TO*1..]->(acc_grp)
+    WHERE acc_grp IS NOT NULL
+      AND ALL(
+        n IN nodes(acc_sub_path)
+        WHERE 'Group' IN labels(n)
+          AND ($include_deleted
+               OR ((n.Action IS NULL OR n.Action <> 'DELETE')
+                   AND coalesce(n.is_active, true) = true))
+      )
+      AND ALL(
+        gr IN relationships(acc_sub_path)
+        WHERE NOT type(gr) STARTS WITH 'NOT_'
+          AND ($include_deleted OR gr.Action IS NULL OR gr.Action <> 'DELETE')
+      )
+    WITH requested_group_ids,
+         collect(DISTINCT acc_grp.id) + collect(DISTINCT acc_sub.id) AS permitted_group_ids
+    WITH [gid IN requested_group_ids WHERE gid IN permitted_group_ids] AS allowed_group_ids
+    WHERE size(allowed_group_ids) > 0
+    """
+    if has_accessible_groups:
+        return """
+    OPTIONAL MATCH (acc_grp:Group)
+    WHERE acc_grp.id IN $accessible_group_ids
+      AND ($include_deleted
+           OR ((acc_grp.Action IS NULL OR acc_grp.Action <> 'DELETE')
+               AND coalesce(acc_grp.is_active, true) = true))
+    OPTIONAL MATCH acc_sub_path = (acc_sub:Group)-[:BELONGS_TO*1..]->(acc_grp)
+    WHERE acc_grp IS NOT NULL
+      AND ALL(
+        n IN nodes(acc_sub_path)
+        WHERE 'Group' IN labels(n)
+          AND ($include_deleted
+               OR ((n.Action IS NULL OR n.Action <> 'DELETE')
+                   AND coalesce(n.is_active, true) = true))
+      )
+      AND ALL(
+        gr IN relationships(acc_sub_path)
+        WHERE NOT type(gr) STARTS WITH 'NOT_'
+          AND ($include_deleted OR gr.Action IS NULL OR gr.Action <> 'DELETE')
+      )
+    WITH [gid IN collect(DISTINCT acc_grp.id) + collect(DISTINCT acc_sub.id) WHERE gid IS NOT NULL] AS allowed_group_ids
+    WHERE size(allowed_group_ids) > 0
+    """
     return """
     OPTIONAL MATCH (root_grp:Group {id: $group_id})
     WHERE $include_deleted
@@ -360,12 +437,23 @@ def _build_nearest_group_filter_clause(max_group_depth: int) -> str:
 def _build_fulltext_candidate_cypher(
     *,
     has_group_filter: bool,
+    has_accessible_groups: bool = False,
+    has_group_id: Optional[bool] = None,
     has_test_id: bool,
     max_group_depth: int,
 ) -> LiteralString:
     """Build Cypher query retrieving filtered :SearchDocument candidates from Neo4j Lucene FULLTEXT index."""
-    group_preamble = _build_group_scope_preamble() if has_group_filter else ""
-    group_filter_clause = _build_nearest_group_filter_clause(max_group_depth) if has_group_filter else ""
+    effective_has_group_id = has_group_filter if has_group_id is None else has_group_id
+    any_group_filter = effective_has_group_id or has_accessible_groups
+    group_preamble = (
+        _build_group_scope_preamble(
+            has_group_id=effective_has_group_id,
+            has_accessible_groups=has_accessible_groups,
+        )
+        if any_group_filter
+        else ""
+    )
+    group_filter_clause = _build_nearest_group_filter_clause(max_group_depth) if any_group_filter else ""
     test_id_clause = "d.test_id = $test_id" if has_test_id else "d.test_id IS NULL"
 
     query = f"""
@@ -810,6 +898,7 @@ class SearchService:
         query: str,
         group_id: Optional[str],
         *,
+        accessible_group_ids: Optional[Sequence[str]] = None,
         limit: int,
         min_score: Optional[float],
         tag: str,
@@ -833,6 +922,13 @@ class SearchService:
         if not clean_query:
             return None
 
+        # Multi-group ReBAC fail-closed semantics: explicit empty list means zero permitted groups.
+        norm_accessible_groups: Optional[List[str]] = None
+        if accessible_group_ids is not None:
+            norm_accessible_groups = _normalize_string_filter(accessible_group_ids) or []
+            if not norm_accessible_groups:
+                return None
+
         clean_group_id = group_id.strip() if isinstance(group_id, str) and group_id.strip() else None
         clean_test_id = test_id.strip() if isinstance(test_id, str) and test_id.strip() else None
         clean_tag = tag.strip() if isinstance(tag, str) and tag.strip() else DEFAULT_EMBEDDING_TAG
@@ -845,12 +941,18 @@ class SearchService:
         norm_field_tags = _normalize_string_filter(target_field_tags)
         candidate_k = _compute_candidate_k(valid_limit)
         has_filters = bool(
-            clean_group_id or clean_test_id or norm_target_labels or norm_field_tags or not include_deleted
+            clean_group_id
+            or norm_accessible_groups is not None
+            or clean_test_id
+            or norm_target_labels
+            or norm_field_tags
+            or not include_deleted
         )
 
         return {
             "query": clean_query,
             "group_id": clean_group_id,
+            "accessible_group_ids": norm_accessible_groups,
             "limit": valid_limit,
             "candidate_k": candidate_k,
             "lucene_limit": _compute_lucene_limit(candidate_k, has_filters=has_filters),
@@ -877,8 +979,12 @@ class SearchService:
             "target_field_tags": ctx["target_field_tags"],
             "include_deleted": ctx["include_deleted"],
         }
+        has_any_group = ctx["group_id"] is not None or ctx["accessible_group_ids"] is not None
         if ctx["group_id"] is not None:
             params["group_id"] = ctx["group_id"]
+        if ctx["accessible_group_ids"] is not None:
+            params["accessible_group_ids"] = ctx["accessible_group_ids"]
+        if has_any_group:
             params["upward_rel_types"] = list(UPWARD_GROUP_RELATION_TYPES)
         if ctx["test_id"] is not None:
             params["test_id"] = ctx["test_id"]
@@ -959,6 +1065,7 @@ class SearchService:
         query: str,
         group_id: Optional[str] = None,
         *,
+        accessible_group_ids: Optional[Sequence[str]] = None,
         limit: int = DEFAULT_SEARCH_LIMIT,
         min_score: Optional[float] = None,
         tag: str = DEFAULT_EMBEDDING_TAG,
@@ -975,6 +1082,7 @@ class SearchService:
         ctx = self._prepare_search_context(
             query,
             group_id,
+            accessible_group_ids=accessible_group_ids,
             limit=limit,
             min_score=min_score,
             tag=tag,
@@ -1007,8 +1115,12 @@ class SearchService:
         if not lucene_query:
             return []
 
+        has_group_id = ctx["group_id"] is not None
+        has_accessible = ctx["accessible_group_ids"] is not None
         candidate_cypher = _build_fulltext_candidate_cypher(
-            has_group_filter=ctx["group_id"] is not None,
+            has_group_filter=has_group_id or has_accessible,
+            has_group_id=has_group_id,
+            has_accessible_groups=has_accessible,
             has_test_id=ctx["test_id"] is not None,
             max_group_depth=ctx["max_group_depth"],
         )
@@ -1067,6 +1179,7 @@ class SearchService:
         query: str,
         group_id: Optional[str] = None,
         *,
+        accessible_group_ids: Optional[Sequence[str]] = None,
         limit: int = DEFAULT_SEARCH_LIMIT,
         min_score: Optional[float] = None,
         tag: str = DEFAULT_EMBEDDING_TAG,
@@ -1086,6 +1199,7 @@ class SearchService:
         coro = self.search_async(
             query,
             group_id,
+            accessible_group_ids=accessible_group_ids,
             limit=limit,
             min_score=min_score,
             tag=tag,

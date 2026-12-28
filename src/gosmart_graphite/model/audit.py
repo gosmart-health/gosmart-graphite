@@ -56,6 +56,7 @@ class AuditAction(str, Enum):
     # FHIR Query Actions
     FHIR_ENCOUNTER_CONTEXT_ACCESSED = "FHIR Encounter Clinical Context Accessed"
     FHIR_SERVICE_REQUEST_LOCATED = "FHIR ServiceRequest Located"
+    REPORTS_SEARCHED = "Reports Searched"
 
     # LLM Configuration Actions
     LLM_CONFIGURATION_CREATED = "LLM Configuration Created"
