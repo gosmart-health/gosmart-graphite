@@ -4,9 +4,9 @@ from typing import Any, Dict, Optional
 import pykka
 from pydantic import ValidationError
 
-from gosmart_graphite.actor.embedding_actor import notify_embedding
+from gosmart_graphite.actor.text_index_actor import notify_text_index
 from gosmart_graphite.core.logging import get_logger
-from gosmart_graphite.model.actor_message import EmbeddingMethod, FhirIngestionMessage
+from gosmart_graphite.model.actor_message import FhirIngestionMessage, TextIndexMethod
 from gosmart_graphite.service.fhir_service import EncRelevantResources, FHIRBatchFetcher, FhirService
 
 logger = get_logger("gosmart_gs.fhir_actor")
@@ -248,7 +248,7 @@ class FhirActor(pykka.ThreadingActor):
                     series_uid=series_uid,
                 )
 
-    def _notify_diagnostic_report_embeddings(
+    def _notify_diagnostic_report_indexing(
         self,
         *,
         resources: EncRelevantResources,
@@ -258,22 +258,22 @@ class FhirActor(pykka.ThreadingActor):
         test_id: Optional[str],
         acted_by: str,
     ) -> None:
-        """Dispatch fire-and-forget embedding tasks for persisted DiagnosticReport resources."""
+        """Dispatch fire-and-forget text indexing tasks for persisted DiagnosticReport resources."""
         if not resources.diagnostic_reports:
             return
 
         for report in resources.diagnostic_reports:
             report_id = getattr(report, "id", None)
             try:
-                notify_embedding(
+                notify_text_index(
                     report,
                     group_id=group_id,
                     test_id=test_id,
-                    method=EmbeddingMethod.DIAGNOSTIC_REPORT,
+                    method=TextIndexMethod.DIAGNOSTIC_REPORT,
                     acted_by=acted_by,
                 )
                 logger.debug(
-                    "fhir_actor_embedding_notified",
+                    "fhir_actor_text_index_notified",
                     diagnostic_report_id=report_id,
                     group_id=group_id,
                     study_uid=study_uid,
@@ -281,7 +281,7 @@ class FhirActor(pykka.ThreadingActor):
                 )
             except Exception as exc:
                 logger.error(
-                    "fhir_actor_embedding_notify_failed",
+                    "fhir_actor_text_index_notify_failed",
                     diagnostic_report_id=report_id,
                     group_id=group_id,
                     study_uid=study_uid,
@@ -383,7 +383,7 @@ class FhirActor(pykka.ThreadingActor):
                             nodes_count=len(upsert_result.get("node_ids", [])),
                             relationships_count=len(upsert_result.get("relationship_ids", [])),
                         )
-                        self._notify_diagnostic_report_embeddings(
+                        self._notify_diagnostic_report_indexing(
                             resources=resources,
                             group_id=group_id,
                             study_uid=study_uid,

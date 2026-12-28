@@ -1,47 +1,139 @@
-"""Semantic vector similarity search and clinical NLU utterance parsing service."""
+"""Hybrid Lucene full-text retrieval, LLM query expansion, cosine reranking, and NLU parsing service."""
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import math
+import re
 import threading
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, List, LiteralString, Optional, Sequence, Type, TypeVar, Union, cast
+from typing import Any, Dict, FrozenSet, List, LiteralString, Optional, Sequence, Tuple, Type, TypeVar, Union, cast
 
 from gosmart_clinical_nlu import IntentModels, ParsedUtterance, load_intent_models
 from gosmart_clinical_nlu import parse_utterance as _nlu_parse_utterance
-from neo4j.exceptions import ClientError, CypherSyntaxError
 from pydantic import BaseModel
 
 from gosmart_graphite.core.config import PROJECT_ROOT, get_settings
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.db.neo4j import Neo4jClient, neo4j_client
-from gosmart_graphite.model.embedding import EMBEDDING_VECTOR_INDEX_NAME
 from gosmart_graphite.model.fhir import EncounterNode, FHIRPatientNode, ImagingStudyNode
 from gosmart_graphite.model.graph import PatientNode, StudyNode
+from gosmart_graphite.model.llm_config import LLM_Config
 from gosmart_graphite.model.search import SearchIncludeLabel, SearchResult
+from gosmart_graphite.model.search_document import SEARCH_TEXT_FULLTEXT_INDEX_NAME
 from gosmart_graphite.nlu import register_graphite_intents
-from gosmart_graphite.service.embedding_service import DEFAULT_EMBEDDING_TAG, EmbeddingService
+from gosmart_graphite.service.embedding_service import (
+    DEFAULT_EMBEDDING_TAG,
+    EmbeddingService,
+    compute_cosine_scores,
+)
 from gosmart_graphite.service.group_service import (
     DEFAULT_MY_GROUP_MAX_DEPTH,
     UPWARD_GROUP_RELATION_TYPES,
     _clean_neo4j_value,
     _validate_max_depth,
 )
+from gosmart_graphite.service.query_expansion_service import (
+    DEFAULT_MAX_ALTERNATES,
+    DEFAULT_QUERY_EXPANSION_TAG,
+    QueryExpansionService,
+)
 
 logger = get_logger("gosmart_gs.search_service")
 
 DEFAULT_SEARCH_LIMIT: int = 20
 DEFAULT_NLU_MODEL_PATH: str = "./nlu_models/intent_models.zip"
-# HNSW stands for Hierarchical Navigable Small World, an algorithm for approximate nearest-neighbor vector search.
-_HNSW_OVERSAMPLE_FACTOR: int = 10
-_HNSW_MIN_CANDIDATES: int = 100
-_HNSW_MAX_CANDIDATES: int = 2000
+_CANDIDATE_OVERSAMPLE_FACTOR: int = 5
+_CANDIDATE_MIN: int = 50
+_CANDIDATE_MAX: int = 200
+_FILTERED_LUCENE_MULTIPLIER: int = 4
+_FILTERED_LUCENE_MAX: int = 1000
+_DEFAULT_EMBED_CONCURRENCY: int = 8
+_DEFAULT_EMBEDDING_CACHE_SIZE: int = 1024
+
+# Escape backslash first so subsequently inserted backslashes are not double-escaped.
+_LUCENE_SPECIAL_CHARS_RE = re.compile(r'([\\+\-&|!(){}\[\]^"~*?:/])')
 
 _TModel = TypeVar("_TModel", bound=BaseModel)
 
 _NLU_MODEL_CACHE_LOCK = threading.Lock()
 _NLU_MODEL_CACHE: Dict[tuple[str, int, int], IntentModels] = {}
+
+EmbeddingCacheKey = Tuple[Tuple[Any, ...], str, Optional[int], str]
+
+
+class EmbeddingLRUCache:
+    """Thread-safe in-memory LRU cache for candidate document embedding vectors."""
+
+    def __init__(self, max_size: int = _DEFAULT_EMBEDDING_CACHE_SIZE) -> None:
+        if isinstance(max_size, bool) or not isinstance(max_size, int) or max_size < 0:
+            raise ValueError(f"max_size must be a non-negative integer, got {max_size!r}")
+        self._max_size = max_size
+        self._entries: OrderedDict[EmbeddingCacheKey, list[float]] = OrderedDict()
+        self._lock = threading.Lock()
+        self._hits: int = 0
+        self._misses: int = 0
+
+    @staticmethod
+    def build_key(
+        text: str,
+        *,
+        model_tag: str,
+        llm_config: Optional[LLM_Config] = None,
+    ) -> EmbeddingCacheKey:
+        """Build a tenant- and model-safe cache key using SHA-256 of normalized text."""
+        normalized = text.strip()
+        text_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        if llm_config is not None:
+            fingerprint = llm_config.client_fingerprint(resolved_api_key="")
+            model_name = (llm_config.model or "").strip().lower()
+            dims = llm_config.dimensions_truncated or llm_config.dimensions
+            return (fingerprint, model_name, dims, text_hash)
+        return (("tag", model_tag), model_tag.strip().lower(), None, text_hash)
+
+    def get(self, key: EmbeddingCacheKey) -> Optional[list[float]]:
+        if self._max_size == 0:
+            with self._lock:
+                self._misses += 1
+            return None
+        with self._lock:
+            vec = self._entries.get(key)
+            if vec is None:
+                self._misses += 1
+                return None
+            self._entries.move_to_end(key)
+            self._hits += 1
+            return list(vec)
+
+    def put(self, key: EmbeddingCacheKey, vector: Sequence[float]) -> None:
+        if self._max_size == 0:
+            return
+        copied = list(vector)
+        with self._lock:
+            if key in self._entries:
+                self._entries.move_to_end(key)
+            self._entries[key] = copied
+            while len(self._entries) > self._max_size:
+                self._entries.popitem(last=False)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._hits = 0
+            self._misses = 0
+
+    def stats(self) -> Dict[str, int]:
+        with self._lock:
+            return {
+                "hits": self._hits,
+                "misses": self._misses,
+                "size": len(self._entries),
+                "max_size": self._max_size,
+            }
 
 
 def _resolve_nlu_model_path(model_path: Union[str, Path]) -> Path:
@@ -73,7 +165,7 @@ def _load_cached_intent_models(resolved_path: Path) -> IntentModels:
 
 
 def _escape_cypher_identifier(identifier: str) -> str:
-    """Validate and backtick-escape a Cypher identifier (such as a vector index name)."""
+    """Validate and backtick-escape a Cypher identifier (such as a full-text index name)."""
     if not isinstance(identifier, str) or not identifier.strip():
         raise ValueError(f"index_name must be a non-empty string, got {identifier!r}")
     clean = identifier.strip()
@@ -83,18 +175,33 @@ def _escape_cypher_identifier(identifier: str) -> str:
     return f"`{escaped}`"
 
 
-def _is_unsupported_cypher25_search_error(exc: Exception) -> bool:
-    """Return True when a Neo4j server rejects Cypher 25 / native SEARCH syntax (e.g., Neo4j 5.x)."""
-    if isinstance(exc, CypherSyntaxError):
-        return True
-    if isinstance(exc, ClientError):
-        code = str(getattr(exc, "code", "") or "")
-        msg = str(exc).upper()
-        if "SYNTAXERROR" in code.upper():
-            return True
-        if "INVALID" in code.upper() and ("CYPHER 25" in msg or "SEARCH" in msg or "VERSION" in msg):
-            return True
-    return False
+def _escape_lucene_phrase(phrase: str) -> str:
+    """Escape Lucene special syntax characters and normalize whitespace for a search phrase."""
+    if not isinstance(phrase, str):
+        return ""
+    collapsed = " ".join(phrase.split())
+    if not collapsed:
+        return ""
+    escaped = _LUCENE_SPECIAL_CHARS_RE.sub(r"\\\1", collapsed)
+    # Guard against reserved boolean keywords parsed as operators inside Lucene expressions.
+    tokens = [f"\\{tok}" if tok.upper() in ("AND", "OR", "NOT") else tok for tok in escaped.split()]
+    return " ".join(tokens)
+
+
+def _build_lucene_query(phrases: Sequence[str]) -> str:
+    """Combine original and alternate phrases into an escaped Lucene OR query string."""
+    escaped_parts: list[str] = []
+    seen: set[str] = set()
+    for phrase in phrases:
+        escaped = _escape_lucene_phrase(phrase)
+        if not escaped:
+            continue
+        key = escaped.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        escaped_parts.append(f"({escaped})")
+    return " OR ".join(escaped_parts)
 
 
 def _validate_limit(limit: int) -> int:
@@ -142,7 +249,13 @@ def _normalize_string_filter(values: Optional[Sequence[str]]) -> Optional[List[s
 
 
 def _compute_candidate_k(limit: int) -> int:
-    return min(max(limit * _HNSW_OVERSAMPLE_FACTOR, _HNSW_MIN_CANDIDATES), _HNSW_MAX_CANDIDATES)
+    return min(max(limit * _CANDIDATE_OVERSAMPLE_FACTOR, _CANDIDATE_MIN), _CANDIDATE_MAX)
+
+
+def _compute_lucene_limit(candidate_k: int, *, has_filters: bool) -> int:
+    if has_filters:
+        return min(candidate_k * _FILTERED_LUCENE_MULTIPLIER, _FILTERED_LUCENE_MAX)
+    return candidate_k
 
 
 def _build_group_scope_preamble() -> str:
@@ -239,9 +352,50 @@ def _build_nearest_group_filter_clause(max_group_depth: int) -> str:
         ORDER BY pri ASC, g.code ASC, g.id ASC
         LIMIT 1
     }}
-    WITH target, best, allowed_group_ids, owning_group_id
+    WITH target, d, r, lucene_score, allowed_group_ids, owning_group_id
     WHERE owning_group_id IN allowed_group_ids
     """
+
+
+def _build_fulltext_candidate_cypher(
+    *,
+    has_group_filter: bool,
+    has_test_id: bool,
+    max_group_depth: int,
+) -> LiteralString:
+    """Build Cypher query retrieving filtered :SearchDocument candidates from Neo4j Lucene FULLTEXT index."""
+    group_preamble = _build_group_scope_preamble() if has_group_filter else ""
+    group_filter_clause = _build_nearest_group_filter_clause(max_group_depth) if has_group_filter else ""
+    test_id_clause = "d.test_id = $test_id" if has_test_id else "d.test_id IS NULL"
+
+    query = f"""
+    {group_preamble}
+    CALL db.index.fulltext.queryNodes($index_name, $lucene_query, {{limit: $lucene_limit}})
+    YIELD node AS d, score AS lucene_score
+    MATCH (target)-[r:HAS_TEXT]->(d)
+    WHERE {test_id_clause}
+      AND ($target_field_tags IS NULL OR d.targetFieldTag IN $target_field_tags)
+      AND ($target_labels IS NULL OR any(lbl IN labels(target) WHERE lbl IN $target_labels))
+      AND ($include_deleted
+           OR ((d.Action IS NULL OR d.Action <> 'DELETE')
+               AND (r.Action IS NULL OR r.Action <> 'DELETE')
+               AND (target.Action IS NULL OR target.Action <> 'DELETE')))
+    {group_filter_clause}
+    WITH target, d, r, lucene_score,
+         (coalesce(d.Action, '') = 'DELETE'
+          OR coalesce(r.Action, '') = 'DELETE'
+          OR coalesce(target.Action, '') = 'DELETE') AS is_deleted
+    ORDER BY lucene_score DESC, d.targetFieldTag ASC, d.id ASC
+    LIMIT $candidate_k
+    RETURN head(labels(target)) AS node_label,
+           target.id AS node_id,
+           d.id AS document_id,
+           coalesce(d.text, '') AS text,
+           d.targetFieldTag AS target_field_tag,
+           lucene_score AS lucene_score,
+           is_deleted AS is_deleted
+    """
+    return cast(LiteralString, query)
 
 
 def _build_context_hydration_clauses(
@@ -264,7 +418,7 @@ def _build_context_hydration_clauses(
             }
             """
         )
-        return_fields.append("encounter_props: encounter_props")
+        return_fields.append("encounter_props AS encounter_props")
 
     if SearchIncludeLabel.FHIR_PATIENT in include_set:
         clauses.append(
@@ -286,7 +440,7 @@ def _build_context_hydration_clauses(
             }
             """
         )
-        return_fields.append("fhir_patient_props: fhir_patient_props")
+        return_fields.append("fhir_patient_props AS fhir_patient_props")
 
     if SearchIncludeLabel.IMAGING_STUDY in include_set:
         clauses.append(
@@ -314,7 +468,7 @@ def _build_context_hydration_clauses(
             }
             """
         )
-        return_fields.append("imaging_studies_props: imaging_studies_props")
+        return_fields.append("imaging_studies_props AS imaging_studies_props")
 
     if SearchIncludeLabel.PATIENT in include_set:
         clauses.append(
@@ -355,7 +509,7 @@ def _build_context_hydration_clauses(
             }
             """
         )
-        return_fields.append("patient_props: patient_props")
+        return_fields.append("patient_props AS patient_props")
 
     if SearchIncludeLabel.STUDY in include_set:
         clauses.append(
@@ -397,151 +551,21 @@ def _build_context_hydration_clauses(
             }
             """
         )
-        return_fields.append("studies_props: studies_props")
+        return_fields.append("studies_props AS studies_props")
 
     return "\n".join(clauses), return_fields
 
 
-def _build_return_map(extra_fields: list[str]) -> str:
-    base_fields = [
-        "score: best.score",
-        "node_label: head(labels(target))",
-        "node_id: target.id",
-        "text: best.text",
-        "target_field_tag: best.target_field_tag",
-        "model_tag: best.model_tag",
-        "embedding_id: best.embedding_id",
-        "is_deleted: best.is_deleted",
-    ]
-    return "{\n" + ",\n".join(f"        {f}" for f in base_fields + extra_fields) + "\n    }"
-
-
-def _build_hnsw_search_cypher(
-    *,
-    index_name: str = EMBEDDING_VECTOR_INDEX_NAME,
-    has_group_filter: bool,
-    has_test_id: bool,
-    include_set: FrozenSet[SearchIncludeLabel],
-    max_group_depth: int,
-    use_cypher25_search: bool = True,
-) -> LiteralString:
-    group_preamble = _build_group_scope_preamble() if has_group_filter else ""
-    group_carry = "allowed_group_ids, " if has_group_filter else ""
-    call_scope = "allowed_group_ids, raw_hits" if has_group_filter else "raw_hits"
-    test_id_clause = "e.test_id = $test_id" if has_test_id else "e.test_id IS NULL"
-    group_filter_clause = _build_nearest_group_filter_clause(max_group_depth) if has_group_filter else ""
-    context_clauses, extra_fields = _build_context_hydration_clauses(include_set)
-    return_map = _build_return_map(extra_fields)
-
-    if use_cypher25_search:
-        escaped_index = _escape_cypher_identifier(index_name)
-        cypher_header = "CYPHER 25"
-        vector_lookup_clause = f"""
-    MATCH (e:Embedding)
-    SEARCH e IN (
-        VECTOR INDEX {escaped_index}
-        FOR $query_vector
-        LIMIT $candidate_k
-    ) SCORE AS score"""
-    else:
-        cypher_header = ""
-        vector_lookup_clause = """
-    CALL db.index.vector.queryNodes($index_name, $candidate_k, $query_vector)
-    YIELD node AS e, score"""
-
-    query = f"""{cypher_header}
-    {group_preamble}
-    {vector_lookup_clause}
-    WITH {group_carry}collect({{e: e, score: score}}) AS raw_hits
-    WITH {group_carry}size(raw_hits) AS raw_hit_count, raw_hits
-    CALL ({call_scope}) {{
-        UNWIND raw_hits AS hit
-        WITH {group_carry}hit.e AS e, hit.score AS score
-        MATCH (e)-[r:EMBEDS]->(target)
-        WHERE e.modelTag = $tag
-          AND {test_id_clause}
-          AND ($min_score IS NULL OR score >= $min_score)
-          AND ($target_field_tags IS NULL OR e.targetFieldTag IN $target_field_tags)
-          AND ($target_labels IS NULL OR any(lbl IN labels(target) WHERE lbl IN $target_labels))
-          AND ($include_deleted
-               OR ((e.Action IS NULL OR e.Action <> 'DELETE')
-                   AND (r.Action IS NULL OR r.Action <> 'DELETE')
-                   AND (target.Action IS NULL OR target.Action <> 'DELETE')))
-        WITH {group_carry}target, e, r, score,
-             (coalesce(e.Action, '') = 'DELETE'
-              OR coalesce(r.Action, '') = 'DELETE'
-              OR coalesce(target.Action, '') = 'DELETE') AS is_deleted
-        ORDER BY score DESC, e.targetFieldTag ASC, e.id ASC
-        WITH {group_carry}target,
-             collect({{
-                 score: score,
-                 text: coalesce(e.text, ''),
-                 target_field_tag: e.targetFieldTag,
-                 model_tag: e.modelTag,
-                 embedding_id: e.id,
-                 is_deleted: is_deleted
-             }})[0] AS best
-        {group_filter_clause}
-        ORDER BY best.score DESC, target.id ASC
-        LIMIT $limit
-        {context_clauses}
-        RETURN collect({return_map}) AS results
-    }}
-    RETURN raw_hit_count, results
-    """
-    return cast(LiteralString, query)
-
-
-def _build_exact_fallback_cypher(
-    *,
-    has_group_filter: bool,
-    has_test_id: bool,
-    include_set: FrozenSet[SearchIncludeLabel],
-    max_group_depth: int,
-) -> LiteralString:
-    group_preamble = _build_group_scope_preamble() if has_group_filter else ""
-    group_carry = "allowed_group_ids, " if has_group_filter else ""
-    test_id_clause = "e.test_id = $test_id" if has_test_id else "e.test_id IS NULL"
-    group_filter_clause = _build_nearest_group_filter_clause(max_group_depth) if has_group_filter else ""
-    context_clauses, extra_fields = _build_context_hydration_clauses(include_set)
-    return_map = _build_return_map(extra_fields)
-
+def _build_context_hydration_cypher(include_set: FrozenSet[SearchIncludeLabel]) -> LiteralString:
+    """Build post-LIMIT hydration Cypher query executed strictly for winning target node IDs."""
+    context_clauses, return_fields = _build_context_hydration_clauses(include_set)
+    fields_cypher = ",\n           ".join(return_fields)
     query = f"""
-    {group_preamble}
-    MATCH (e:Embedding)-[r:EMBEDS]->(target)
-    WHERE e.modelTag = $tag
-      AND {test_id_clause}
-      AND e.vector IS NOT NULL
-      AND size(e.vector) = size($query_vector)
-      AND ($target_field_tags IS NULL OR e.targetFieldTag IN $target_field_tags)
-      AND ($target_labels IS NULL OR any(lbl IN labels(target) WHERE lbl IN $target_labels))
-      AND ($include_deleted
-           OR ((e.Action IS NULL OR e.Action <> 'DELETE')
-               AND (r.Action IS NULL OR r.Action <> 'DELETE')
-               AND (target.Action IS NULL OR target.Action <> 'DELETE')))
-    WITH {group_carry}e, r, target,
-         vector.similarity.cosine(e.vector, $query_vector) AS score
-    WHERE score IS NOT NULL
-      AND ($min_score IS NULL OR score >= $min_score)
-    WITH {group_carry}target, e, r, score,
-         (coalesce(e.Action, '') = 'DELETE'
-          OR coalesce(r.Action, '') = 'DELETE'
-          OR coalesce(target.Action, '') = 'DELETE') AS is_deleted
-    ORDER BY score DESC, e.targetFieldTag ASC, e.id ASC
-    WITH {group_carry}target,
-         collect({{
-             score: score,
-             text: coalesce(e.text, ''),
-             target_field_tag: e.targetFieldTag,
-             model_tag: e.modelTag,
-             embedding_id: e.id,
-             is_deleted: is_deleted
-         }})[0] AS best
-    {group_filter_clause}
-    ORDER BY best.score DESC, target.id ASC
-    LIMIT $limit
+    UNWIND $target_ids AS tid
+    MATCH (target {{id: tid}})
     {context_clauses}
-    RETURN collect({return_map}) AS results
+    RETURN target.id AS node_id,
+           {fields_cypher}
     """
     return cast(LiteralString, query)
 
@@ -566,78 +590,151 @@ def _hydrate_node_list(model_cls: Type[_TModel], raw_list: Any) -> List[_TModel]
     return hydrated
 
 
-def _hydrate_results(
-    raw_items: Sequence[Any],
+def _apply_context_hydration(
+    results: List[SearchResult],
+    hydration_rows: Sequence[Any],
     include_set: FrozenSet[SearchIncludeLabel],
 ) -> List[SearchResult]:
-    results: List[SearchResult] = []
-    for item in raw_items:
-        if not isinstance(item, dict):
+    by_node_id: dict[str, dict[str, Any]] = {}
+    for row in hydration_rows:
+        if not isinstance(row, dict):
             continue
-        clean = _clean_neo4j_value(item)
-        encounter = (
-            _hydrate_node(EncounterNode, clean.get("encounter_props"))
-            if SearchIncludeLabel.ENCOUNTER in include_set
-            else None
-        )
-        fhir_patient = (
-            _hydrate_node(FHIRPatientNode, clean.get("fhir_patient_props"))
-            if SearchIncludeLabel.FHIR_PATIENT in include_set
-            else None
-        )
-        imaging_studies = (
-            _hydrate_node_list(ImagingStudyNode, clean.get("imaging_studies_props"))
-            if SearchIncludeLabel.IMAGING_STUDY in include_set
-            else None
-        )
-        patient = (
-            _hydrate_node(PatientNode, clean.get("patient_props"))
-            if SearchIncludeLabel.PATIENT in include_set
-            else None
-        )
-        studies = (
-            _hydrate_node_list(StudyNode, clean.get("studies_props"))
-            if SearchIncludeLabel.STUDY in include_set
-            else None
-        )
-        results.append(
-            SearchResult(
-                score=float(clean["score"]),
-                node_label=str(clean.get("node_label") or ""),
-                node_id=str(clean["node_id"]),
-                text=str(clean.get("text") or ""),
-                target_field_tag=clean.get("target_field_tag"),
-                model_tag=clean.get("model_tag"),
-                embedding_id=clean.get("embedding_id"),
-                is_deleted=bool(clean.get("is_deleted", False)),
-                encounter=encounter,
-                fhir_patient=fhir_patient,
-                imaging_studies=imaging_studies,
-                patient=patient,
-                studies=studies,
-            )
-        )
+        cleaned = _clean_neo4j_value(row)
+        nid = str(cleaned.get("node_id") or "")
+        if nid:
+            by_node_id[nid] = cleaned
+
+    for res in results:
+        extra = by_node_id.get(res.node_id)
+        if not extra:
+            continue
+        if SearchIncludeLabel.ENCOUNTER in include_set:
+            res.encounter = _hydrate_node(EncounterNode, extra.get("encounter_props"))
+        if SearchIncludeLabel.FHIR_PATIENT in include_set:
+            res.fhir_patient = _hydrate_node(FHIRPatientNode, extra.get("fhir_patient_props"))
+        if SearchIncludeLabel.IMAGING_STUDY in include_set:
+            res.imaging_studies = _hydrate_node_list(ImagingStudyNode, extra.get("imaging_studies_props"))
+        if SearchIncludeLabel.PATIENT in include_set:
+            res.patient = _hydrate_node(PatientNode, extra.get("patient_props"))
+        if SearchIncludeLabel.STUDY in include_set:
+            res.studies = _hydrate_node_list(StudyNode, extra.get("studies_props"))
     return results
 
 
+def _rank_and_deduplicate_candidates(
+    candidates: Sequence[Dict[str, Any]],
+    *,
+    queries: Sequence[str],
+    query_vectors: Sequence[Sequence[float]],
+    candidate_vector_map: Dict[str, list[float]],
+    model_tag: str,
+    min_score: Optional[float],
+    limit: int,
+) -> List[SearchResult]:
+    """Score candidates by max cosine similarity across expanded queries and deduplicate per target node."""
+    # Pre-filter candidates that have non-empty text and a computed vector.
+    scorable: list[tuple[Dict[str, Any], list[float]]] = []
+    for raw in candidates:
+        if not isinstance(raw, dict):
+            continue
+        cleaned = _clean_neo4j_value(raw)
+        text = str(cleaned.get("text") or "").strip()
+        vec = candidate_vector_map.get(text)
+        if not vec:
+            continue
+        scorable.append((cleaned, vec))
+
+    if not scorable or not query_vectors:
+        return []
+
+    target_vectors = [vec for _, vec in scorable]
+    # score_matrix[q_idx][c_idx] -> cosine similarity in [0.0, 1.0]
+    score_matrix = [compute_cosine_scores(q_vec, target_vectors) for q_vec in query_vectors]
+
+    # Track best winning document per target node_id.
+    best_by_node: dict[str, tuple[tuple[float, float, str, str], SearchResult]] = {}
+
+    for c_idx, (cand, _) in enumerate(scorable):
+        best_score = -1.0
+        best_query = queries[0]
+        for q_idx, q_scores in enumerate(score_matrix):
+            q_score = q_scores[c_idx]
+            if q_score > best_score:
+                best_score = q_score
+                best_query = queries[q_idx]
+
+        node_id = str(cand.get("node_id") or "")
+        if not node_id:
+            continue
+        lucene_score_raw = cand.get("lucene_score")
+        lucene_score = float(lucene_score_raw) if lucene_score_raw is not None else 0.0
+        field_tag = cand.get("target_field_tag")
+        doc_id = cand.get("document_id")
+
+        sort_key = (
+            best_score,
+            lucene_score,
+            # Invert ascending tie-breakers by keeping a separate comparison for dedup.
+            "" if field_tag is None else str(field_tag),
+            "" if doc_id is None else str(doc_id),
+        )
+        candidate_result = SearchResult(
+            score=best_score,
+            lucene_score=lucene_score,
+            matched_query=best_query,
+            node_label=str(cand.get("node_label") or ""),
+            node_id=node_id,
+            text=str(cand.get("text") or ""),
+            target_field_tag=field_tag,
+            model_tag=model_tag,
+            document_id=doc_id,
+            is_deleted=bool(cand.get("is_deleted", False)),
+        )
+
+        existing = best_by_node.get(node_id)
+        if existing is None:
+            best_by_node[node_id] = (sort_key, candidate_result)
+        else:
+            prev_key = existing[0]
+            if (sort_key[0], sort_key[1]) > (prev_key[0], prev_key[1]) or (
+                (sort_key[0], sort_key[1]) == (prev_key[0], prev_key[1])
+                and (sort_key[2], sort_key[3]) < (prev_key[2], prev_key[3])
+            ):
+                best_by_node[node_id] = (sort_key, candidate_result)
+
+    winning = [entry[1] for entry in best_by_node.values()]
+    if min_score is not None:
+        winning = [r for r in winning if r.score >= min_score]
+
+    winning.sort(key=lambda r: (-r.score, -(r.lucene_score or 0.0), r.node_id))
+    return winning[:limit]
+
+
 class SearchService:
-    """Performs semantic vector similarity search and clinical NLU utterance parsing."""
+    """Hybrid Lucene full-text retrieval, LLM query expansion, cosine reranking, and NLU parsing service."""
 
     def __init__(
         self,
         embedding_service: Optional[EmbeddingService] = None,
         client: Optional[Neo4jClient] = None,
-        index_name: str = EMBEDDING_VECTOR_INDEX_NAME,
+        index_name: str = SEARCH_TEXT_FULLTEXT_INDEX_NAME,
         *,
+        query_expansion_service: Optional[QueryExpansionService] = None,
+        embedding_cache: Optional[EmbeddingLRUCache] = None,
+        embed_concurrency: int = _DEFAULT_EMBED_CONCURRENCY,
         nlu_model_path: Optional[Union[str, Path]] = None,
         intent_models: Optional[IntentModels] = None,
         require_nlu_model: bool = False,
     ) -> None:
         _escape_cypher_identifier(index_name)
+        if isinstance(embed_concurrency, bool) or not isinstance(embed_concurrency, int) or embed_concurrency <= 0:
+            raise ValueError(f"embed_concurrency must be a positive integer, got {embed_concurrency!r}")
         self.client = client or neo4j_client
         self.embedding_service = embedding_service or EmbeddingService()
+        self.query_expansion_service = query_expansion_service or QueryExpansionService()
+        self.embedding_cache = embedding_cache if embedding_cache is not None else EmbeddingLRUCache()
+        self.embed_concurrency = embed_concurrency
         self.index_name = index_name.strip()
-        self._use_cypher25_search: bool = True
         self.nlu_model_path: Optional[Path] = None
         self.intent_models: Optional[IntentModels] = self._init_nlu_models(
             nlu_model_path=nlu_model_path,
@@ -697,11 +794,7 @@ class SearchService:
         *,
         ref_date: Optional[datetime] = None,
     ) -> ParsedUtterance:
-        """Parse a clinical query utterance into its matched intent, confidence scores, and slots.
-
-        Proxies :func:`gosmart_clinical_nlu.parse_utterance` against the preloaded
-        :class:`IntentModels` bundle initialized during :meth:`__init__`.
-        """
+        """Parse a clinical query utterance into its matched intent, confidence scores, and slots."""
         if not isinstance(utterance, str):
             raise ValueError(f"utterance must be a string, got {type(utterance).__name__}")
         if self.intent_models is None:
@@ -720,6 +813,8 @@ class SearchService:
         limit: int,
         min_score: Optional[float],
         tag: str,
+        expansion_tag: str,
+        max_alternates: int,
         include: Optional[Sequence[Union[SearchIncludeLabel, str]]],
         target_labels: Optional[Sequence[str]],
         target_field_tags: Optional[Sequence[str]],
@@ -731,6 +826,8 @@ class SearchService:
         valid_min_score = _validate_min_score(min_score)
         valid_depth = _validate_max_depth(max_group_depth)
         include_set = _normalize_include_labels(include)
+        if isinstance(max_alternates, bool) or not isinstance(max_alternates, int) or max_alternates < 0:
+            raise ValueError(f"max_alternates must be a non-negative integer, got {max_alternates!r}")
 
         clean_query = query.strip() if isinstance(query, str) else ""
         if not clean_query:
@@ -739,35 +836,43 @@ class SearchService:
         clean_group_id = group_id.strip() if isinstance(group_id, str) and group_id.strip() else None
         clean_test_id = test_id.strip() if isinstance(test_id, str) and test_id.strip() else None
         clean_tag = tag.strip() if isinstance(tag, str) and tag.strip() else DEFAULT_EMBEDDING_TAG
+        clean_exp_tag = (
+            expansion_tag.strip()
+            if isinstance(expansion_tag, str) and expansion_tag.strip()
+            else DEFAULT_QUERY_EXPANSION_TAG
+        )
         norm_target_labels = _normalize_string_filter(target_labels)
         norm_field_tags = _normalize_string_filter(target_field_tags)
+        candidate_k = _compute_candidate_k(valid_limit)
+        has_filters = bool(
+            clean_group_id or clean_test_id or norm_target_labels or norm_field_tags or not include_deleted
+        )
 
         return {
             "query": clean_query,
             "group_id": clean_group_id,
             "limit": valid_limit,
-            "candidate_k": _compute_candidate_k(valid_limit),
+            "candidate_k": candidate_k,
+            "lucene_limit": _compute_lucene_limit(candidate_k, has_filters=has_filters),
             "min_score": valid_min_score,
             "tag": clean_tag,
+            "expansion_tag": clean_exp_tag,
+            "max_alternates": max_alternates,
             "include_set": include_set,
             "target_labels": norm_target_labels,
             "target_field_tags": norm_field_tags,
             "include_deleted": bool(include_deleted),
             "test_id": clean_test_id,
             "max_group_depth": valid_depth,
-            "has_filters": bool(
-                clean_group_id or clean_test_id or norm_target_labels or norm_field_tags or not include_deleted
-            ),
+            "has_filters": has_filters,
         }
 
-    def _build_query_params(self, ctx: Dict[str, Any], query_vector: List[float]) -> Dict[str, Any]:
+    def _build_fulltext_params(self, ctx: Dict[str, Any], lucene_query: str) -> Dict[str, Any]:
         params: Dict[str, Any] = {
             "index_name": self.index_name,
+            "lucene_query": lucene_query,
+            "lucene_limit": ctx["lucene_limit"],
             "candidate_k": ctx["candidate_k"],
-            "query_vector": query_vector,
-            "limit": ctx["limit"],
-            "min_score": ctx["min_score"],
-            "tag": ctx["tag"],
             "target_labels": ctx["target_labels"],
             "target_field_tags": ctx["target_field_tags"],
             "include_deleted": ctx["include_deleted"],
@@ -779,89 +884,75 @@ class SearchService:
             params["test_id"] = ctx["test_id"]
         return params
 
-    def _execute_query_sync(self, cypher: LiteralString, params: Dict[str, Any]) -> List[Dict[str, Any]]:
-        driver = self.client.get_sync_driver()
-        with driver.session(database=self.client.settings.DB_DATABASE) as session:
-            result = session.run(cypher, params)
-            return [record.data() for record in result]
+    async def _resolve_embedding_config_if_supported(self, ctx: Dict[str, Any]) -> Optional[LLM_Config]:
+        resolver = getattr(self.embedding_service, "resolve_config_async", None)
+        if callable(resolver):
+            return await resolver(
+                tag=ctx["tag"],
+                group_id=ctx["group_id"],
+                test_id=ctx["test_id"],
+            )
+        return None
 
-    async def _run_hnsw_query_async(
+    async def _embed_queries_and_candidates_async(
         self,
         *,
-        has_group: bool,
-        has_test_id: bool,
-        include_set: FrozenSet[SearchIncludeLabel],
-        max_group_depth: int,
-        params: Dict[str, Any],
-    ) -> List[Dict[str, Any]]:
-        use_c25 = self._use_cypher25_search
-        hnsw_cypher = _build_hnsw_search_cypher(
-            index_name=self.index_name,
-            has_group_filter=has_group,
-            has_test_id=has_test_id,
-            include_set=include_set,
-            max_group_depth=max_group_depth,
-            use_cypher25_search=use_c25,
-        )
-        try:
-            return await self.client.execute_query(hnsw_cypher, params)
-        except Exception as exc:
-            if not use_c25 or not _is_unsupported_cypher25_search_error(exc):
-                raise
-            self._use_cypher25_search = False
-            logger.info(
-                "search_cypher25_unsupported_falling_back_to_query_nodes",
-                index_name=self.index_name,
-                error=str(exc),
-            )
-            legacy_cypher = _build_hnsw_search_cypher(
-                index_name=self.index_name,
-                has_group_filter=has_group,
-                has_test_id=has_test_id,
-                include_set=include_set,
-                max_group_depth=max_group_depth,
-                use_cypher25_search=False,
-            )
-            return await self.client.execute_query(legacy_cypher, params)
+        queries: Sequence[str],
+        candidates: Sequence[Dict[str, Any]],
+        ctx: Dict[str, Any],
+        llm_config: Optional[LLM_Config],
+    ) -> tuple[list[list[float]], dict[str, list[float]]]:
+        semaphore = asyncio.Semaphore(self.embed_concurrency)
 
-    def _run_hnsw_query_sync(
-        self,
-        *,
-        has_group: bool,
-        has_test_id: bool,
-        include_set: FrozenSet[SearchIncludeLabel],
-        max_group_depth: int,
-        params: Dict[str, Any],
-    ) -> List[Dict[str, Any]]:
-        use_c25 = self._use_cypher25_search
-        hnsw_cypher = _build_hnsw_search_cypher(
-            index_name=self.index_name,
-            has_group_filter=has_group,
-            has_test_id=has_test_id,
-            include_set=include_set,
-            max_group_depth=max_group_depth,
-            use_cypher25_search=use_c25,
-        )
-        try:
-            return self._execute_query_sync(hnsw_cypher, params)
-        except Exception as exc:
-            if not use_c25 or not _is_unsupported_cypher25_search_error(exc):
-                raise
-            self._use_cypher25_search = False
-            logger.info(
-                "search_cypher25_unsupported_falling_back_to_query_nodes",
-                index_name=self.index_name,
-                error=str(exc),
+        # Deduplicate unique non-empty candidate texts while preserving order.
+        unique_texts: list[str] = []
+        seen_texts: set[str] = set()
+        for cand in candidates:
+            if not isinstance(cand, dict):
+                continue
+            text = str(cand.get("text") or "").strip()
+            if text and text not in seen_texts:
+                seen_texts.add(text)
+                unique_texts.append(text)
+
+        candidate_vector_map: dict[str, list[float]] = {}
+        missing_texts: list[tuple[str, EmbeddingCacheKey]] = []
+        for text in unique_texts:
+            cache_key = EmbeddingLRUCache.build_key(
+                text,
+                model_tag=ctx["tag"],
+                llm_config=llm_config,
             )
-            legacy_cypher = _build_hnsw_search_cypher(
-                index_name=self.index_name,
-                has_group_filter=has_group,
-                has_test_id=has_test_id,
-                include_set=include_set,
-                max_group_depth=max_group_depth,
-                use_cypher25_search=False,
-            )
-            return self._execute_query_sync(legacy_cypher, params)
+            cached = self.embedding_cache.get(cache_key)
+            if cached is not None:
+                candidate_vector_map[text] = cached
+            else:
+                missing_texts.append((text, cache_key))
+
+        async def _embed_one(text: str, *, is_query: bool) -> list[float]:
+            async with semaphore:
+                return await self.embedding_service.embed_text_async(
+                    text,
+                    is_query=is_query,
+                    group_id=ctx["group_id"],
+                    tag=ctx["tag"],
+                    test_id=ctx["test_id"],
+                    llm_config=llm_config,
+                )
+
+        query_tasks = [_embed_one(q, is_query=True) for q in queries]
+        cand_tasks = [_embed_one(text, is_query=False) for text, _ in missing_texts]
+
+        all_vectors = await asyncio.gather(*query_tasks, *cand_tasks)
+        query_count = len(query_tasks)
+        query_vectors = all_vectors[:query_count]
+        new_cand_vectors = all_vectors[query_count:]
+
+        for (text, cache_key), vec in zip(missing_texts, new_cand_vectors):
+            self.embedding_cache.put(cache_key, vec)
+            candidate_vector_map[text] = vec
+
+        return query_vectors, candidate_vector_map
 
     async def search_async(
         self,
@@ -871,6 +962,8 @@ class SearchService:
         limit: int = DEFAULT_SEARCH_LIMIT,
         min_score: Optional[float] = None,
         tag: str = DEFAULT_EMBEDDING_TAG,
+        expansion_tag: str = DEFAULT_QUERY_EXPANSION_TAG,
+        max_alternates: int = DEFAULT_MAX_ALTERNATES,
         include: Optional[Sequence[Union[SearchIncludeLabel, str]]] = None,
         target_labels: Optional[Sequence[str]] = None,
         target_field_tags: Optional[Sequence[str]] = None,
@@ -878,13 +971,15 @@ class SearchService:
         test_id: Optional[str] = None,
         max_group_depth: int = DEFAULT_MY_GROUP_MAX_DEPTH,
     ) -> List[SearchResult]:
-        """Asynchronously perform semantic vector search over Neo4j :Embedding nodes."""
+        """Asynchronously execute LLM-expanded Lucene full-text retrieval + cosine reranking."""
         ctx = self._prepare_search_context(
             query,
             group_id,
             limit=limit,
             min_score=min_score,
             tag=tag,
+            expansion_tag=expansion_tag,
+            max_alternates=max_alternates,
             include=include,
             target_labels=target_labels,
             target_field_tags=target_field_tags,
@@ -895,52 +990,77 @@ class SearchService:
         if ctx is None:
             return []
 
-        query_vector = await self.embedding_service.embed_text_async(
-            ctx["query"],
-            is_query=True,
-            group_id=ctx["group_id"],
-            tag=ctx["tag"],
-            test_id=ctx["test_id"],
-        )
+        # 1. Expand query via LLM (gracefully falls back to [] with WARNING on error/unconfigured).
+        alternates: list[str] = []
+        if ctx["max_alternates"] > 0:
+            alternates = await self.query_expansion_service.expand_query_async(
+                ctx["query"],
+                group_id=ctx["group_id"],
+                tag=ctx["expansion_tag"],
+                max_alternates=ctx["max_alternates"],
+                test_id=ctx["test_id"],
+            )
+        all_queries = [ctx["query"], *alternates]
 
-        params = self._build_query_params(ctx, query_vector)
-        has_group = ctx["group_id"] is not None
-        has_test_id = ctx["test_id"] is not None
-
-        rows = await self._run_hnsw_query_async(
-            has_group=has_group,
-            has_test_id=has_test_id,
-            include_set=ctx["include_set"],
-            max_group_depth=ctx["max_group_depth"],
-            params=params,
-        )
-        if not rows:
+        # 2. Retrieve filtered candidates from Neo4j Lucene FULLTEXT index.
+        lucene_query = _build_lucene_query(all_queries)
+        if not lucene_query:
             return []
 
-        raw_hit_count = int(rows[0].get("raw_hit_count") or 0)
-        raw_results = rows[0].get("results") or []
+        candidate_cypher = _build_fulltext_candidate_cypher(
+            has_group_filter=ctx["group_id"] is not None,
+            has_test_id=ctx["test_id"] is not None,
+            max_group_depth=ctx["max_group_depth"],
+        )
+        params = self._build_fulltext_params(ctx, lucene_query)
+        candidate_rows = await self.client.execute_query(candidate_cypher, params)
+        if not candidate_rows:
+            return []
 
-        if ctx["has_filters"] and len(raw_results) < ctx["limit"] and raw_hit_count >= ctx["candidate_k"]:
-            logger.debug(
-                "search_hnsw_saturated_running_exact_fallback",
-                group_id=ctx["group_id"],
-                tag=ctx["tag"],
-                raw_hit_count=raw_hit_count,
-                candidate_k=ctx["candidate_k"],
-                survived=len(raw_results),
-                limit=ctx["limit"],
-            )
-            fallback_cypher = _build_exact_fallback_cypher(
-                has_group_filter=has_group,
-                has_test_id=has_test_id,
-                include_set=ctx["include_set"],
-                max_group_depth=ctx["max_group_depth"],
-            )
-            fallback_rows = await self.client.execute_query(fallback_cypher, params)
-            if fallback_rows:
-                raw_results = fallback_rows[0].get("results") or []
+        # 3. Resolve embedding LLM_Config once and vectorize queries + uncached candidates concurrently.
+        llm_config = await self._resolve_embedding_config_if_supported(ctx)
+        query_vectors, candidate_vector_map = await self._embed_queries_and_candidates_async(
+            queries=all_queries,
+            candidates=candidate_rows,
+            ctx=ctx,
+            llm_config=llm_config,
+        )
 
-        return _hydrate_results(raw_results, ctx["include_set"])
+        # 4. Score by max cosine similarity across expanded queries, deduplicate per target node, slice to limit.
+        results = _rank_and_deduplicate_candidates(
+            candidate_rows,
+            queries=all_queries,
+            query_vectors=query_vectors,
+            candidate_vector_map=candidate_vector_map,
+            model_tag=ctx["tag"],
+            min_score=ctx["min_score"],
+            limit=ctx["limit"],
+        )
+
+        logger.info(
+            "search_hybrid_completed",
+            group_id=ctx["group_id"],
+            tag=ctx["tag"],
+            expansion_tag=ctx["expansion_tag"],
+            alternates=alternates,
+            candidate_count=len(candidate_rows),
+            result_count=len(results),
+            cache_stats=self.embedding_cache.stats(),
+        )
+
+        # 5. Hydrate optional related graph context strictly for winning <= limit target nodes.
+        if results and ctx["include_set"]:
+            hydration_cypher = _build_context_hydration_cypher(ctx["include_set"])
+            hydration_rows = await self.client.execute_query(
+                hydration_cypher,
+                {
+                    "target_ids": [r.node_id for r in results],
+                    "include_deleted": ctx["include_deleted"],
+                },
+            )
+            results = _apply_context_hydration(results, hydration_rows, ctx["include_set"])
+
+        return results
 
     def search(
         self,
@@ -950,6 +1070,8 @@ class SearchService:
         limit: int = DEFAULT_SEARCH_LIMIT,
         min_score: Optional[float] = None,
         tag: str = DEFAULT_EMBEDDING_TAG,
+        expansion_tag: str = DEFAULT_QUERY_EXPANSION_TAG,
+        max_alternates: int = DEFAULT_MAX_ALTERNATES,
         include: Optional[Sequence[Union[SearchIncludeLabel, str]]] = None,
         target_labels: Optional[Sequence[str]] = None,
         target_field_tags: Optional[Sequence[str]] = None,
@@ -957,13 +1079,18 @@ class SearchService:
         test_id: Optional[str] = None,
         max_group_depth: int = DEFAULT_MY_GROUP_MAX_DEPTH,
     ) -> List[SearchResult]:
-        """Synchronously perform semantic vector search over Neo4j :Embedding nodes."""
-        ctx = self._prepare_search_context(
+        """Synchronously execute LLM-expanded Lucene retrieval + cosine reranking.
+
+        Safe to call from both synchronous scripts and environments with an active asyncio event loop.
+        """
+        coro = self.search_async(
             query,
             group_id,
             limit=limit,
             min_score=min_score,
             tag=tag,
+            expansion_tag=expansion_tag,
+            max_alternates=max_alternates,
             include=include,
             target_labels=target_labels,
             target_field_tags=target_field_tags,
@@ -971,55 +1098,17 @@ class SearchService:
             test_id=test_id,
             max_group_depth=max_group_depth,
         )
-        if ctx is None:
-            return []
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
 
-        query_vector = self.embedding_service.embed_text(
-            ctx["query"],
-            is_query=True,
-            group_id=ctx["group_id"],
-            tag=ctx["tag"],
-            test_id=ctx["test_id"],
-        )
+        if loop is not None and loop.is_running():
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(asyncio.run, coro)
+                return future.result()
 
-        params = self._build_query_params(ctx, query_vector)
-        has_group = ctx["group_id"] is not None
-        has_test_id = ctx["test_id"] is not None
-
-        rows = self._run_hnsw_query_sync(
-            has_group=has_group,
-            has_test_id=has_test_id,
-            include_set=ctx["include_set"],
-            max_group_depth=ctx["max_group_depth"],
-            params=params,
-        )
-        if not rows:
-            return []
-
-        raw_hit_count = int(rows[0].get("raw_hit_count") or 0)
-        raw_results = rows[0].get("results") or []
-
-        if ctx["has_filters"] and len(raw_results) < ctx["limit"] and raw_hit_count >= ctx["candidate_k"]:
-            logger.debug(
-                "search_hnsw_saturated_running_exact_fallback",
-                group_id=ctx["group_id"],
-                tag=ctx["tag"],
-                raw_hit_count=raw_hit_count,
-                candidate_k=ctx["candidate_k"],
-                survived=len(raw_results),
-                limit=ctx["limit"],
-            )
-            fallback_cypher = _build_exact_fallback_cypher(
-                has_group_filter=has_group,
-                has_test_id=has_test_id,
-                include_set=ctx["include_set"],
-                max_group_depth=ctx["max_group_depth"],
-            )
-            fallback_rows = self._execute_query_sync(fallback_cypher, params)
-            if fallback_rows:
-                raw_results = fallback_rows[0].get("results") or []
-
-        return _hydrate_results(raw_results, ctx["include_set"])
+        return asyncio.run(coro)
 
 
 search_service = SearchService()
@@ -1027,8 +1116,14 @@ search_service = SearchService()
 __all__ = [
     "DEFAULT_NLU_MODEL_PATH",
     "DEFAULT_SEARCH_LIMIT",
+    "EmbeddingLRUCache",
     "IntentModels",
     "ParsedUtterance",
     "SearchService",
+    "_build_fulltext_candidate_cypher",
+    "_build_lucene_query",
+    "_compute_candidate_k",
+    "_compute_lucene_limit",
+    "_escape_lucene_phrase",
     "search_service",
 ]

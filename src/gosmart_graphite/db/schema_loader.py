@@ -19,7 +19,7 @@ SCHEMA_SCRIPT_FILES: tuple[str, ...] = (
     "config_schema.cypher",
     "dicom_schema.cypher",
     "fhir_schema.cypher",
-    "embedding_schema.cypher",
+    "search_schema.cypher",
     "migration_schema.cypher",
 )
 

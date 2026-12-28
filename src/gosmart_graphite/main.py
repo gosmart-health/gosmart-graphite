@@ -15,10 +15,10 @@ from gosmart_graphite.actor import (
     get_transcode_actor,
     stop_audit_actor,
     stop_dicom_actor,
-    stop_embedding_actor,
     stop_fhir_actor,
     stop_storage_migration_actor,
     stop_store_scu_actor,
+    stop_text_index_actor,
     stop_transcode_actor,
 )
 from gosmart_graphite.api.v1.router import api_v1_router
@@ -150,7 +150,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     stop_store_scu_actor()
     stop_storage_migration_actor()
     stop_fhir_actor()
-    stop_embedding_actor()
+    stop_text_index_actor()
     stop_audit_actor()
     await neo4j_client.close()
     logger.info("server_shutdown_complete")

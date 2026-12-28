@@ -53,8 +53,11 @@ uv run --group docs zensical build --strict --clean
   processing.
 - **Storage-Agnostic Media Service** — Unified async interface for local disk,
   GCS (`gs://`), S3 (`s3://`), Azure Blob (`az://`), and Windows UNC shares.
-- **Vector Embeddings & GraphRAG** — Group-scoped `LLM_Config` nodes resolved
-  via Genkit (Ollama and Google Vertex AI / Gemini).
+- **Hybrid Full-Text Search & GraphRAG** — Model-agnostic `:SearchDocument`
+  nodes (`[:HAS_TEXT]`) indexed in Neo4j Lucene (`report_text_fulltext_idx`),
+  combined with group-scoped `LLM_Config` query expansion (`query-expansion`)
+  and on-the-fly cosine reranking via Genkit (Ollama and Google Vertex AI /
+  Gemini).
 - **Security & Auth** — JWT access/refresh tokens, API keys (`gs_live_`),
   Google OAuth2/OIDC, scoped RBAC, and Argon2 password hashing.
 - **Built-in MCP Server & CLI** — StreamableHTTP, SSE, and STDIO transports for

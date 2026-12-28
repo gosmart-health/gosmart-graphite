@@ -236,7 +236,7 @@ def test_embedding_service_client_cache_invalidation_on_config_change() -> None:
         created_clients.append(client)
         return client
 
-    with patch("gosmart_graphite.service.embedding_service.Genkit", side_effect=_fake_genkit) as genkit_cls:
+    with patch("gosmart_graphite.service.genkit_client.Genkit", side_effect=_fake_genkit) as genkit_cls:
         svc = EmbeddingService(llm_config_service=mock_llm_svc, settings=Settings(_env_file=None))
         svc.embed_text("First text")
         svc.embed_text("Second text same config")

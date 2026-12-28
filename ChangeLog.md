@@ -10,6 +10,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Please be aware that this product is still in active development with
 > rapid development iterations and frequent breaking changes.
 
+## [Unreleased]
+
+### Changed (Breaking)
+
+- **Lucene Full-Text Indexing & Hybrid Retrieve-and-Rerank Search (#35)**: Replaced persisted `:Embedding` / `[:EMBEDS]` / HNSW `embedding_vector_idx` ingestion with model-agnostic `:SearchDocument` nodes linked via `[:HAS_TEXT]` and indexed by Neo4j Lucene `FULLTEXT` index `report_text_fulltext_idx` (`db/search_schema.cypher`).
+  - Renamed indexing-only components away from embedding terminology: `model/search_document.py` (`SearchDocument`, `HasTextRelation`), `actor/text_index_actor.py` (`TextIndexActor`, `TextIndexMethod`, `TextIndexMessage`, `notify_text_index`, `stop_text_index_actor`), and `DiagnosticReportService.register_report_texts()` (removed `compute_embeddings()`).
+  - Extracted shared Genkit provider/client creation and thread-safe caching into `service/genkit_client.py`.
+  - Added `QueryExpansionService` (`LLM_Config.tag = 'query-expansion'`, up to 3 alternates, graceful fallback with warning log on unconfigured/error/timeout).
+  - Rewrote `SearchService` with escaped Lucene `OR` retrieval (filtered over-fetch `min(candidate_k * 4, 1000)` capped at `candidate_k = min(max(limit * 5, 50), 200)`), bounded-concurrency query-time vectorization, tenant/model-safe `EmbeddingLRUCache`, `max(cosine)` reranking (`matched_query`, `lucene_score`, `document_id`), and post-LIMIT context hydration.
+
+### Fixed
+
+- **Group Traversal Performance (`group_service._build_my_group_query`)**: Replaced the unbounded `VarLengthExpand(All) *0..8` Cypher query (which scanned all `:Group` nodes and expanded ~1.37M estimated paths on larger graphs) with a level-by-level BFS anchored on `start.id = $node_id` that stops at the earliest hop containing an active `:Group`.
+
 ## [0.1.4] - 2026-12-25
 
 ### Added
