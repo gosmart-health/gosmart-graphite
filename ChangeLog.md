@@ -10,6 +10,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Please be aware that this product is still in active development with
 > rapid development iterations and frequent breaking changes.
 
+## [0.1.6] - 2026-12-29
+
+### Added
+
+- **HL7 v2 Plain MLLP Interface & `ORU^R01` FHIR Trigger (#41)**:
+  - Added per-group `HL7Configuration` Neo4j node (`AuditableNode`), `HasHl7ConfigRelation` (`HAS_HL7_CONFIG`), schema constraint/indexes (`db/config_schema.cypher`), and `HL7ConfigService` with active port conflict checks.
+  - Added zero-dependency HL7 v2 parser and dynamic `ACK^<trigger>` builder (`service/hl7_parser.py`) extracting strictly Accession Number fields (`OBR-20.1` → `OBR-18.1` → `OBR-3.1` → `OBR-2.1` → `ORC-3.1` → `ORC-2.1` → `ORC-25`).
+  - Added extensible `Hl7MessageRouter`, `Hl7MllpInstance`, and `Hl7MllpManager` (`service/hl7_mllp_service.py`) with `ORU^R01` pre-registered as a fire-and-forget trigger dispatching to `FhirActor`.
+  - Added `FhirFetchScope` (`all`, `oru_report`) and `trigger_source` to `FhirIngestionMessage`, plus `FhirService.fetch_oru_resources_by_accession()` fetching only `Encounter`, `Condition`, and `DiagnosticReport` (`preliminary`, `final`, `corrected`) and logging `Encounter.status == "finished"`.
+  - Added `/api/v1/hl7` REST endpoints (`/status`, `/start`, `/stop`, `/simulate`, `/configs`), `GOSMART_GS_HL7_*` base defaults (`HL7_ENABLED=false`), audit actions (`HL7_*`), and unit tests.
+
+### Fixed
+
+- **`FhirActor` Accession-Only Dispatch**: Relaxed `FhirActor.on_receive()` to process messages when either `study_uid` or `accession_number` is present (previously skipped when `study_uid` was empty), added bounded exponential backoff retries on transient HTTP/network errors (`429`/`5xx`/timeout/connect), and invalidated the Encounter context cache after upsert.
+
 ## [0.1.5] - 2026-12-28
 
 ### Added
