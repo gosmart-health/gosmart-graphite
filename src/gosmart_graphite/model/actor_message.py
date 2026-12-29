@@ -188,6 +188,13 @@ class DicomMockIngestionMessage(BaseModel):
         return self
 
 
+class FhirFetchScope(StrEnum):
+    """Controls which FHIR resources FhirActor fetches and upserts."""
+
+    ALL = "all"
+    ORU_REPORT = "oru_report"
+
+
 class FhirIngestionMessage(BaseModel):
     """Validated message payload for FhirActor resource fetch and graph registration."""
 
@@ -218,6 +225,16 @@ class FhirIngestionMessage(BaseModel):
     group_id: Optional[str] = Field(
         default=None,
         description="Optional associated Group deterministic ID for ReBAC tenancy",
+    )
+    resource_scope: FhirFetchScope = Field(
+        default=FhirFetchScope.ALL,
+        description=(
+            "Fetch scope: 'all' for full encounter bundle or 'oru_report' for Encounter/Condition/DiagnosticReport"
+        ),
+    )
+    trigger_source: Optional[str] = Field(
+        default=None,
+        description="Optional trigger identifier (e.g. 'hl7:ORU^R01:<msg_ctrl_id>')",
     )
 
     @field_validator("patient_id", "accession_number", "study_uid", "series_uid", mode="before")
