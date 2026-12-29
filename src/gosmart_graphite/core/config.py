@@ -33,7 +33,7 @@ class Settings(BaseSettings):
 
     # Server Core Settings
     APP_NAME: str = Field(default="Gosmart.Health GRAPHITE", description="Application Name")
-    APP_VERSION: str = Field(default="0.1.5", description="API Version")
+    APP_VERSION: str = Field(default="0.1.6", description="API Version")
     DEBUG: bool = Field(default=False, description="Debug mode flag")
     DEV_MODE: bool = Field(
         default=False,
@@ -148,6 +148,40 @@ class Settings(BaseSettings):
         default=256,
         ge=1,
         description="Maximum number of Encounter clinical contexts retained in the in-memory TTL cache",
+    )
+
+    # HL7 v2 MLLP Settings (base defaults; overridden per-group by HL7Configuration nodes)
+    HL7_ENABLED: bool = Field(
+        default=False,
+        description="Enable HL7 v2 plain MLLP TCP listeners on startup",
+    )
+    HL7_HOST: str = Field(
+        default="0.0.0.0",
+        description="Default bind host for HL7 v2 MLLP listeners",
+    )
+    HL7_PORT: int = Field(
+        default=2575,
+        ge=1,
+        le=65535,
+        description="Default TCP port for fallback HL7 v2 MLLP listener (default: 2575)",
+    )
+    HL7_APP_NAME: str = Field(
+        default="GOSMART_GRAPHITE",
+        description="Default Receiving Application name (MSH-5 / ACK MSH-3)",
+    )
+    HL7_FACILITY: str = Field(
+        default="GOSMART_HEALTH",
+        description="Default Receiving Facility name (MSH-6 / ACK MSH-4)",
+    )
+    HL7_FETCH_MAX_RETRIES: int = Field(
+        default=3,
+        ge=0,
+        description="Max internal retries in FhirActor for transient downstream FHIR errors",
+    )
+    HL7_FETCH_RETRY_BACKOFF_SEC: float = Field(
+        default=1.0,
+        gt=0.0,
+        description="Base exponential backoff delay (seconds) for FhirActor transient error retries",
     )
 
     # Dynamic LLM Configuration Security Settings

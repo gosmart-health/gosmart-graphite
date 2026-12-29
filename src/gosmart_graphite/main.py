@@ -128,6 +128,29 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         except Exception as e:
             logger.error("dicom_scp_start_failed", error=str(e), exc_info=True)
 
+    # Initialize HL7 v2 MLLP listeners for active HL7 configurations (disabled by default)
+    if settings.HL7_ENABLED:
+        try:
+            from gosmart_graphite.service.hl7_config_service import hl7_config_service
+            from gosmart_graphite.service.hl7_mllp_service import hl7_mllp_manager
+
+            active_hl7_configs = await hl7_config_service.list_hl7_configs(enabled_only=True)
+            if not active_hl7_configs:
+                active_hl7_configs = [
+                    {
+                        "id": f"default_hl7_{settings.HL7_PORT}",
+                        "host": settings.HL7_HOST,
+                        "port": settings.HL7_PORT,
+                        "app_name": settings.HL7_APP_NAME,
+                        "facility": settings.HL7_FACILITY,
+                        "enabled": True,
+                        "allowed_message_types": ["ORU^R01"],
+                    }
+                ]
+            await hl7_mllp_manager.sync_from_configurations(active_hl7_configs)
+        except Exception as e:
+            logger.error("hl7_mllp_start_failed", error=str(e), exc_info=True)
+
     # Initialize and run MCP StreamableHTTP session manager task group
     from gosmart_graphite.service.mcp_service import dynamic_mcp_streamable_app, mcp
 
@@ -145,6 +168,12 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             pynetdicom_service.stop_all()
         except Exception as e:
             logger.warning("dicom_scp_stop_failed", error=str(e))
+    try:
+        from gosmart_graphite.service.hl7_mllp_service import hl7_mllp_manager
+
+        await hl7_mllp_manager.stop_all()
+    except Exception as e:
+        logger.warning("hl7_mllp_stop_failed", error=str(e))
     stop_dicom_actor()
     stop_transcode_actor()
     stop_store_scu_actor()

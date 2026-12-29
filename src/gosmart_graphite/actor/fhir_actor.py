@@ -1,13 +1,21 @@
 import asyncio
+import time
 from typing import Any, Dict, Optional
 
+import httpx
 import pykka
 from pydantic import ValidationError
 
 from gosmart_graphite.actor.text_index_actor import notify_text_index
+from gosmart_graphite.core.config import get_settings
 from gosmart_graphite.core.logging import get_logger
-from gosmart_graphite.model.actor_message import FhirIngestionMessage, TextIndexMethod
-from gosmart_graphite.service.fhir_service import EncRelevantResources, FHIRBatchFetcher, FhirService
+from gosmart_graphite.model.actor_message import FhirFetchScope, FhirIngestionMessage, TextIndexMethod
+from gosmart_graphite.service.fhir_service import (
+    EncRelevantResources,
+    FHIRBatchFetcher,
+    FhirService,
+    invalidate_encounter_context_cache,
+)
 
 logger = get_logger("gosmart_gs.fhir_actor")
 
@@ -313,12 +321,14 @@ class FhirActor(pykka.ThreadingActor):
             return {"success": False, "error": f"Unsupported message type: {type(message).__name__}"}
 
         patient_id = fhir_msg.patient_id
-        accession_number = fhir_msg.accession_number or ""
-        study_uid = fhir_msg.study_uid
+        accession_number = (fhir_msg.accession_number or "").strip()
+        study_uid = (fhir_msg.study_uid or "").strip()
         series_uid = fhir_msg.series_uid
         test_id = fhir_msg.test_id
         acted_by = fhir_msg.acted_by
         group_id = fhir_msg.group_id
+        resource_scope = fhir_msg.resource_scope
+        trigger_source = fhir_msg.trigger_source
 
         logger.debug(
             "fhir_actor_message_received",
@@ -327,25 +337,78 @@ class FhirActor(pykka.ThreadingActor):
             study_uid=study_uid,
             series_uid=series_uid,
             group_id=group_id,
+            resource_scope=resource_scope.value,
+            trigger_source=trigger_source,
         )
 
         upsert_result: Optional[Dict[str, Any]] = None
-        if study_uid and self._loop:
+        if (study_uid or accession_number) and self._loop:
             fhir, accession_system = self._resolve_fhir_service(group_id=group_id, test_id=test_id)
+            settings = get_settings()
+            max_retries = settings.HL7_FETCH_MAX_RETRIES
+            base_backoff = settings.HL7_FETCH_RETRY_BACKOFF_SEC
             try:
-                resources = self._loop.run_until_complete(
-                    fhir.fetch_relevant_resources_of_study(
-                        study_uid,
-                        accession_number=accession_number or None,
-                        accession_system=accession_system,
-                    )
-                )
+                resources: Optional[EncRelevantResources] = None
+                for attempt in range(max_retries + 1):
+                    try:
+                        if resource_scope == FhirFetchScope.ORU_REPORT:
+                            resources = self._loop.run_until_complete(
+                                fhir.fetch_oru_resources_by_accession(
+                                    accession_number=accession_number,
+                                    accession_system=accession_system,
+                                )
+                            )
+                        else:
+                            resources = self._loop.run_until_complete(
+                                fhir.fetch_relevant_resources_of_study(
+                                    study_uid,
+                                    accession_number=accession_number or None,
+                                    accession_system=accession_system,
+                                )
+                            )
+                        break
+                    except httpx.HTTPStatusError as http_err:
+                        status_code = http_err.response.status_code if http_err.response is not None else 0
+                        is_retryable = status_code == 429 or status_code >= 500
+                        if not is_retryable or attempt >= max_retries:
+                            raise
+                        delay = base_backoff * (2**attempt)
+                        logger.warning(
+                            "fhir_actor_retrying_transient_http_error",
+                            status_code=status_code,
+                            attempt=attempt + 1,
+                            max_retries=max_retries,
+                            delay_sec=delay,
+                            accession_number=accession_number,
+                            study_uid=study_uid,
+                        )
+                        time.sleep(delay)
+                    except (httpx.TimeoutException, httpx.ConnectError) as net_err:
+                        if attempt >= max_retries:
+                            raise
+                        delay = base_backoff * (2**attempt)
+                        logger.warning(
+                            "fhir_actor_retrying_transient_network_error",
+                            error=str(net_err),
+                            attempt=attempt + 1,
+                            max_retries=max_retries,
+                            delay_sec=delay,
+                            accession_number=accession_number,
+                            study_uid=study_uid,
+                        )
+                        time.sleep(delay)
+
                 if self._has_resources(resources):
+                    assert resources is not None
                     logger.info(
-                        f"Got the FHIR resources for Study: {study_uid}",
+                        f"Got the FHIR resources for Study: {study_uid or accession_number}",
                         study_uid=study_uid,
                         series_uid=series_uid,
+                        accession_number=accession_number,
+                        resource_scope=resource_scope.value,
+                        trigger_source=trigger_source,
                         encounter_id=getattr(resources.encounter, "id", None),
+                        encounter_status=getattr(resources.encounter, "status", None),
                         patient_id=getattr(resources.patient, "id", None),
                         imaging_studies=len(resources.imaging_studies),
                         diagnostic_reports=len(resources.diagnostic_reports),
@@ -376,10 +439,19 @@ class FhirActor(pykka.ThreadingActor):
                             test_id=test_id,
                             acted_by=acted_by,
                         )
+                        enc_ids = [
+                            node["id"]
+                            for node in upsert_result.get("nodes", [])
+                            if isinstance(node, dict) and node.get("label") == "Encounter" and node.get("id")
+                        ]
+                        if enc_ids:
+                            invalidate_encounter_context_cache(enc_ids)
                         logger.info(
                             "fhir_graph_registered",
                             study_uid=study_uid,
                             series_uid=series_uid,
+                            accession_number=accession_number,
+                            resource_scope=resource_scope.value,
                             nodes_count=len(upsert_result.get("node_ids", [])),
                             relationships_count=len(upsert_result.get("relationship_ids", [])),
                         )
@@ -396,13 +468,16 @@ class FhirActor(pykka.ThreadingActor):
                             "fhir_graph_registration_failed",
                             study_uid=study_uid,
                             series_uid=series_uid,
+                            accession_number=accession_number,
                         )
                     self.last_status = "SUCCESS"
                 else:
                     logger.info(
-                        f"Did not get the FHIR resources for Study: {study_uid}",
+                        f"Did not get the FHIR resources for Study: {study_uid or accession_number}",
                         study_uid=study_uid,
                         series_uid=series_uid,
+                        accession_number=accession_number,
+                        resource_scope=resource_scope.value,
                         errors=resources.errors if resources else [],
                     )
                     self.last_status = "NOT_FOUND"
@@ -471,9 +546,11 @@ def notify_fhir(
     test_id: Optional[str] = None,
     acted_by: str = "fhir_actor",
     group_id: Optional[str] = None,
+    resource_scope: FhirFetchScope = FhirFetchScope.ALL,
+    trigger_source: Optional[str] = None,
 ) -> None:
     """Convenience fire-and-forget helper to send patient_id, accession_number,
-    study_uid, series_uid, and group_id to FhirActor.
+    study_uid, series_uid, group_id, and fetch scope to FhirActor.
     """
     try:
         actor_ref = get_fhir_actor()
@@ -487,6 +564,8 @@ def notify_fhir(
                     test_id=test_id,
                     acted_by=acted_by,
                     group_id=group_id,
+                    resource_scope=resource_scope,
+                    trigger_source=trigger_source,
                 )
             )
     except Exception as e:

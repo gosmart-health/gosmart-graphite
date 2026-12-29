@@ -2,6 +2,7 @@ from gosmart_graphite.model.actor_message import (
     DicomAssociationReleasedMessage,
     DicomIngestionMessage,
     DicomMockIngestionMessage,
+    FhirFetchScope,
     FhirIngestionMessage,
     TextIndexMessage,
     TextIndexMethod,
@@ -125,6 +126,14 @@ from gosmart_graphite.model.graph import (
     TransferStatusNode,
 )
 from gosmart_graphite.model.health import HealthResponse, ServiceHealth
+from gosmart_graphite.model.hl7_config import (
+    HasHl7ConfigRelation,
+    HL7ConfigurationCreateRequest,
+    HL7ConfigurationGroupSummary,
+    HL7ConfigurationNode,
+    HL7ConfigurationResponse,
+    HL7ConfigurationUpdateRequest,
+)
 from gosmart_graphite.model.media import MediaMetadata, ParsedStorageUri, StorageScheme
 from gosmart_graphite.model.result import (
     STATUS_BAD_DATA,
@@ -154,6 +163,7 @@ __all__ = [
     "DicomAssociationReleasedMessage",
     "DicomIngestionMessage",
     "DicomMockIngestionMessage",
+    "FhirFetchScope",
     "FhirIngestionMessage",
     "TextIndexMethod",
     "TextIndexMessage",
@@ -180,6 +190,12 @@ __all__ = [
     "FHIRConfigurationGroupSummary",
     "FHIRConfigurationResponse",
     "HasFhirConfigRelation",
+    "HL7ConfigurationNode",
+    "HL7ConfigurationCreateRequest",
+    "HL7ConfigurationUpdateRequest",
+    "HL7ConfigurationGroupSummary",
+    "HL7ConfigurationResponse",
+    "HasHl7ConfigRelation",
     "TransferStatusNode",
     "HasStudyRelation",
     "HasSeriesRelation",

@@ -48,6 +48,13 @@ uv run --group docs zensical build --strict --clean
 - **DICOM & DICOMweb Services** — Runtime-configurable multi-SCP lifecycle
   (`C-ECHO`, `C-STORE`, `C-FIND`, `C-GET`, `C-MOVE`), presentation-context
   enforcement, and RESTful `STOW-RS` / `WADO-RS` / `QIDO-RS`.
+- **HL7 v2 MLLP Listener (opt-in)** — Per-group plain MLLP TCP listeners
+  (`HL7Configuration` / `GOSMART_GS_HL7_*`, disabled by default) with an
+  extensible message handler registry. `ORU^R01` messages trigger
+  fire-and-forget `FhirActor` imports of `Encounter`, `Condition`, and
+  `DiagnosticReport` (`preliminary`/`final`/`corrected`) by Accession Number.
+  Managed via `/api/v1/hl7` (`/status`, `/start`, `/stop`, `/simulate`,
+  `/configs`).
 - **Actor-Based Concurrency** — Pykka actors (`DicomIngestionActor`,
   `FhirActor`, `AuditActor`, `StoreSCUActor`) for non-blocking background
   processing.
