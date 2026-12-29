@@ -2,9 +2,10 @@ from gosmart_graphite.model.actor_message import (
     DicomAssociationReleasedMessage,
     DicomIngestionMessage,
     DicomMockIngestionMessage,
-    EmbeddingMessage,
-    EmbeddingMethod,
+    FhirFetchScope,
     FhirIngestionMessage,
+    TextIndexMessage,
+    TextIndexMethod,
 )
 from gosmart_graphite.model.audit import (
     AuditAction,
@@ -53,14 +54,6 @@ from gosmart_graphite.model.dicom_config import (
     DICOMConfigurationResponse,
     DICOMConfigurationUpdateRequest,
     HasDicomConfigurationRelation,
-)
-from gosmart_graphite.model.embedding import (
-    DEFAULT_EMBEDDING_VECTOR_DIMENSIONS,
-    EMBEDDING_VECTOR_INDEX_NAME,
-    DiagnosticReportFieldTag,
-    Embedding,
-    EmbeddingNode,
-    EmbedsRelation,
 )
 from gosmart_graphite.model.fhir import (
     FHIR_ALL_SCHEMA_DDL,
@@ -133,6 +126,14 @@ from gosmart_graphite.model.graph import (
     TransferStatusNode,
 )
 from gosmart_graphite.model.health import HealthResponse, ServiceHealth
+from gosmart_graphite.model.hl7_config import (
+    HasHl7ConfigRelation,
+    HL7ConfigurationCreateRequest,
+    HL7ConfigurationGroupSummary,
+    HL7ConfigurationNode,
+    HL7ConfigurationResponse,
+    HL7ConfigurationUpdateRequest,
+)
 from gosmart_graphite.model.media import MediaMetadata, ParsedStorageUri, StorageScheme
 from gosmart_graphite.model.result import (
     STATUS_BAD_DATA,
@@ -145,6 +146,13 @@ from gosmart_graphite.model.search import (
     SearchIncludeLabel,
     SearchResult,
 )
+from gosmart_graphite.model.search_document import (
+    SEARCH_TEXT_FULLTEXT_INDEX_NAME,
+    DiagnosticReportFieldTag,
+    HasTextRelation,
+    SearchDocument,
+    SearchDocumentNode,
+)
 from gosmart_graphite.model.system import (
     SystemBootstrapResponse,
     SystemResponse,
@@ -155,9 +163,10 @@ __all__ = [
     "DicomAssociationReleasedMessage",
     "DicomIngestionMessage",
     "DicomMockIngestionMessage",
+    "FhirFetchScope",
     "FhirIngestionMessage",
-    "EmbeddingMethod",
-    "EmbeddingMessage",
+    "TextIndexMethod",
+    "TextIndexMessage",
     "PatientModel",
     "StudyModel",
     "SeriesModel",
@@ -181,17 +190,22 @@ __all__ = [
     "FHIRConfigurationGroupSummary",
     "FHIRConfigurationResponse",
     "HasFhirConfigRelation",
+    "HL7ConfigurationNode",
+    "HL7ConfigurationCreateRequest",
+    "HL7ConfigurationUpdateRequest",
+    "HL7ConfigurationGroupSummary",
+    "HL7ConfigurationResponse",
+    "HasHl7ConfigRelation",
     "TransferStatusNode",
     "HasStudyRelation",
     "HasSeriesRelation",
     "HasInstanceRelation",
     "HasDicomConfigurationRelation",
-    "DEFAULT_EMBEDDING_VECTOR_DIMENSIONS",
-    "EMBEDDING_VECTOR_INDEX_NAME",
+    "SEARCH_TEXT_FULLTEXT_INDEX_NAME",
     "DiagnosticReportFieldTag",
-    "Embedding",
-    "EmbeddingNode",
-    "EmbedsRelation",
+    "SearchDocument",
+    "SearchDocumentNode",
+    "HasTextRelation",
     "generate_deterministic_id",
     "to_negated_relation_type",
     "to_positive_relation_type",

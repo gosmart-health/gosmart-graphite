@@ -10,6 +10,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 > Please be aware that this product is still in active development with
 > rapid development iterations and frequent breaking changes.
 
+## [0.1.6] - 2026-12-29
+
+### Added
+
+- **HL7 v2 Plain MLLP Interface & `ORU^R01` FHIR Trigger (#41)**:
+  - Added per-group `HL7Configuration` Neo4j node (`AuditableNode`), `HasHl7ConfigRelation` (`HAS_HL7_CONFIG`), schema constraint/indexes (`db/config_schema.cypher`), and `HL7ConfigService` with active port conflict checks.
+  - Added zero-dependency HL7 v2 parser and dynamic `ACK^<trigger>` builder (`service/hl7_parser.py`) extracting strictly Accession Number fields (`OBR-20.1` → `OBR-18.1` → `OBR-3.1` → `OBR-2.1` → `ORC-3.1` → `ORC-2.1` → `ORC-25`).
+  - Added extensible `Hl7MessageRouter`, `Hl7MllpInstance`, and `Hl7MllpManager` (`service/hl7_mllp_service.py`) with `ORU^R01` pre-registered as a fire-and-forget trigger dispatching to `FhirActor`.
+  - Added `FhirFetchScope` (`all`, `oru_report`) and `trigger_source` to `FhirIngestionMessage`, plus `FhirService.fetch_oru_resources_by_accession()` fetching only `Encounter`, `Condition`, and `DiagnosticReport` (`preliminary`, `final`, `corrected`) and logging `Encounter.status == "finished"`.
+  - Added `/api/v1/hl7` REST endpoints (`/status`, `/start`, `/stop`, `/simulate`, `/configs`), `GOSMART_GS_HL7_*` base defaults (`HL7_ENABLED=false`), audit actions (`HL7_*`), and unit tests.
+
+### Fixed
+
+- **`FhirActor` Accession-Only Dispatch**: Relaxed `FhirActor.on_receive()` to process messages when either `study_uid` or `accession_number` is present (previously skipped when `study_uid` was empty), added bounded exponential backoff retries on transient HTTP/network errors (`429`/`5xx`/timeout/connect), and invalidated the Encounter context cache after upsert.
+
+## [0.1.5] - 2026-12-28
+
+### Added
+
+- **MCP `search_reports` Tool (#38)**: Exposed hybrid Lucene + LLM-expanded cosine reranking search via MCP (`service/mcp_service.py`), added multi-group ReBAC scoping (`accessible_group_ids`, fail-closed on `[]`, intersection with explicit `group_id`) to `SearchService`, restricted `include_deleted=True` to admin roles, added `AuditAction.REPORTS_SEARCHED`, and updated `execute_cypher` docstring and MCP docs.
+- **`SearchDocument` Backfill Script**: Added idempotent `scripts/backfill_search_documents.py` (with `--dry-run`, `--test-id`, and `--limit`) to index existing `:DiagnosticReport` nodes into `:SearchDocument` + `[:HAS_TEXT]`.
+
+### Changed
+
+- **Dependency Upgrades & Pinning**: Upgraded and pinned runtime dependencies in `pyproject.toml` / `uv.lock` (`cryptography 51.0.1`, `fastapi 0.170.1`, `fhir-resources 8.4.0`, `gcsfs 2026.12.0`, `genkit` / `genkit-google-genai` / `genkit-ollama 0.15.0`, `httpx 0.29.0`, `mcp 2.4.1`, `numpy 2.5.5`, `pydantic-settings 2.16.4`, `pykka 4.6.0`, `pyrefly 1.5.3`, `python-multipart 0.0.37`, `typer 0.30.3`, `uvicorn 0.58.0`).
+
+### Changed (Breaking)
+
+- **Lucene Full-Text Indexing & Hybrid Retrieve-and-Rerank Search (#35)**: Replaced persisted `:Embedding` / `[:EMBEDS]` / HNSW `embedding_vector_idx` ingestion with model-agnostic `:SearchDocument` nodes linked via `[:HAS_TEXT]` and indexed by Neo4j Lucene `FULLTEXT` index `report_text_fulltext_idx` (`db/search_schema.cypher`).
+  - Renamed indexing-only components away from embedding terminology: `model/search_document.py` (`SearchDocument`, `HasTextRelation`), `actor/text_index_actor.py` (`TextIndexActor`, `TextIndexMethod`, `TextIndexMessage`, `notify_text_index`, `stop_text_index_actor`), and `DiagnosticReportService.register_report_texts()` (removed `compute_embeddings()`).
+  - Extracted shared Genkit provider/client creation and thread-safe caching into `service/genkit_client.py`.
+  - Added `QueryExpansionService` (`LLM_Config.tag = 'query-expansion'`, up to 3 alternates, graceful fallback with warning log on unconfigured/error/timeout).
+  - Rewrote `SearchService` with escaped Lucene `OR` retrieval (filtered over-fetch `min(candidate_k * 4, 1000)` capped at `candidate_k = min(max(limit * 5, 50), 200)`), bounded-concurrency query-time vectorization, tenant/model-safe `EmbeddingLRUCache`, `max(cosine)` reranking (`matched_query`, `lucene_score`, `document_id`), and post-LIMIT context hydration.
+
+### Fixed
+
+- **Group Traversal Performance (`group_service._build_my_group_query`)**: Replaced the unbounded `VarLengthExpand(All) *0..8` Cypher query (which scanned all `:Group` nodes and expanded ~1.37M estimated paths on larger graphs) with a level-by-level BFS anchored on `start.id = $node_id` that stops at the earliest hop containing an active `:Group`.
+
 ## [0.1.4] - 2026-12-25
 
 ### Added

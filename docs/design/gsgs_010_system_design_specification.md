@@ -78,7 +78,7 @@ graph TD
     - `config_schema.cypher`: `DICOMConfiguration`, `FHIRConfiguration`, and `LLM_Config` constraints/indexes (`llm_config_tag_idx`) plus configuration association relationship indexes (`HAS_LLM_CONFIG`, `HAS_FHIR_CONFIG`, `HAS_DICOM_CONFIGURATION`, `SERVES`, and `NOT_*` counterparts).
     - `dicom_schema.cypher`: Deterministic `id` and DICOM UID uniqueness constraints for `Patient`, `Study`, `Series`, and `Instance`.
     - `fhir_schema.cypher`: FHIR R4B resource uniqueness constraints, property indexes, and cross-domain `Study.accession_number` index.
-    - `embedding_schema.cypher`: `:Embedding` uniqueness constraint (`id`), property indexes (`test_id`, `modelTag`, `targetFieldTag`), relationship indexes (`EMBEDS`, `NOT_EMBEDS`), and 768-dimension cosine `CREATE VECTOR INDEX` (`embedding_vector_idx` on `(:Embedding).vector`).
+    - `search_schema.cypher`: `:SearchDocument` uniqueness constraint (`id`), property indexes (`test_id`, `targetFieldTag`), relationship indexes (`HAS_TEXT`, `NOT_HAS_TEXT`), and Lucene `CREATE FULLTEXT INDEX` (`report_text_fulltext_idx` on `(:SearchDocument).text`, analyzer `'standard-no-stop-words'`, `eventually_consistent: false`).
   - **Fail-fast & Triage Semantics**: Missing manifest scripts, lexical/parse errors, or Cypher execution errors raise a non-negotiable `SchemaInitializationError` logging the exact script filename, 1-based line number(s) (including Neo4j column offsets when available), failing statement, and underlying database error, aborting startup.
   - **Startup Connectivity Policy (`GOSMART_GS_DEV_MODE`)**: In production (`DEV_MODE=false`), `GraphService.init_schema_constraints()` automatically retries Neo4j connectivity with capped exponential backoff (`GOSMART_GS_DB_CONNECT_RETRY_TIMEOUT_SEC`, default `600s`; `0` = indefinite) to ride out transient cloud outages or upgrades before raising `SchemaInitializationError`. Setting `GOSMART_GS_DEV_MODE=true` relaxes offline Neo4j connectivity during local development.
 
@@ -103,13 +103,13 @@ graph TD
   - `LLM_Config` (`LLMConfigNode`, `__label__ = "LLM_Config"`): Auditable node capturing `tag` (globally unique purpose key), normalized `provider`, `model`, `url`, `dimensions`, `dimensions_truncated` (validated `<= dimensions`), `api_key`, `location`, `project_id`, `extra_config`, and `description`.
   - `HasLlmConfigRelation` (`__type__ = "HAS_LLM_CONFIG"`): Links sponsoring `(:Group)` to `(:LLM_Config)`.
   - API/CLI DTOs: `LLMConfigCreateRequest`, `LLMConfigUpdateRequest`, `LLMConfigAssignRequest`, `LLMConfigGroupSummary`, `LLMConfigResponse` (always masks `api_key` and exposes `has_api_key` and `api_key_source`).
-* **`embedding.py`**: Decoupled vector embedding graph models:
-  - `Embedding` (`EmbeddingNode`, `__label__ = "Embedding"`): Auditable node storing `modelTag` (e.g., `LLM_Config.tag`), `size` (auto-validated vector length), `vector` (L2-normalized float array indexed by `embedding_vector_idx`), `text` (original source text embedded), and `targetFieldTag` (e.g., `FINDINGS`, `CONCLUSION`) with target-scoped deterministic UUIDv5 `id` generation.
-  - `EmbedsRelation` (`__type__ = "EMBEDS"`): Auditable relationship linking `(:Embedding)-[:EMBEDS {aspect}]->(target domain node)`.
-  - `DiagnosticReportFieldTag` (`StrEnum`): Canonical field/aspect tags (`FINDINGS`, `CONCLUSION`) for `DiagnosticReport` embeddings.
-* **`search.py`**: Semantic vector search DTO models:
+* **`search_document.py`**: Decoupled full-text search document graph models:
+  - `SearchDocument` (`SearchDocumentNode`, `__label__ = "SearchDocument"`): Auditable model-agnostic node storing `text` (indexed by `report_text_fulltext_idx`) and `targetFieldTag` (e.g., `FINDINGS`, `CONCLUSION`) with target-scoped deterministic UUIDv5 `id` generation — no persisted vectors or `modelTag`.
+  - `HasTextRelation` (`__type__ = "HAS_TEXT"`): Auditable relationship linking `(target domain node)-[:HAS_TEXT {aspect}]->(:SearchDocument)` (soft-dissociates to `NOT_HAS_TEXT`).
+  - `DiagnosticReportFieldTag` (`StrEnum`): Canonical field/aspect tags (`FINDINGS`, `CONCLUSION`) for indexed `DiagnosticReport` sections.
+* **`search.py`**: Hybrid search DTO models:
   - `SearchIncludeLabel` (`StrEnum`): Opt-in context node labels (`Encounter`, `FHIR_Patient`, `ImagingStudy`, `Patient`, `Study`).
-  - `SearchResult`: Deduplicated target node match (`score`, `node_label`, `node_id`, `text`, `target_field_tag`, `model_tag`, `embedding_id`, `is_deleted`, plus optional hydrated `encounter`, `fhir_patient`, `imaging_studies`, `patient`, and `studies` fields).
+  - `SearchResult`: Deduplicated target node match (`score`, `lucene_score`, `matched_query`, `node_label`, `node_id`, `text`, `target_field_tag`, `model_tag`, `document_id`, `is_deleted`, plus optional hydrated `encounter`, `fhir_patient`, `imaging_studies`, `patient`, and `studies` fields).
 * **`dicom.py`**: Pydantic models for domain entities:
   - `PatientModel`: `patient_id`, `patient_name`, `patient_birth_date`, `patient_sex`
   - `StudyModel`: `study_instance_uid`, `study_date`, `study_time`, `study_description`, `accession_number`
@@ -130,13 +130,21 @@ graph TD
   - `resolve_target_group()`: Matches active `Group` by `id`, `name`, or `code` (defaults to `'GoSmart Health'`; fails on 0 or `>1` matches).
   - `upsert_llm_config()`: Overwrite clones prior canonical state to `<id>__archived__<hex>` (`Action='DELETE'`) with `[:NOT_HAS_LLM_CONFIG]` links on previously linked groups while preserving active `[:HAS_LLM_CONFIG]` links across all sponsoring groups.
   - `resolve_config_for_group()` / `resolve_config_for_group_sync()`: Upward `(:Group)-[:BELONGS_TO*0..]->(:Group)` shortest-path resolution with `'GoSmart Health'` fallback; raises on same-depth ambiguity.
+* **`genkit_client.py`**:
+  - Shared provider resolution (`ollama`, `googleai`, `vertexai`), model identifier normalization, client construction, and thread-safe `GenkitClientCache` keyed by `(provider, client_fingerprint)`. Reused by both `EmbeddingService` and `QueryExpansionService`.
 * **`embedding_service.py`**:
-  - `EmbeddingService` (aliased as `VectorService`) dynamically resolves active `LLM_Config` (default `tag='embedding-v1'`) for the active `Group` (`ContextVar` or explicit `group_id`).
-  - Maintains a thread-safe Genkit client cache keyed by resolved config fingerprint (`provider`, `url`, resolved `api_key`, `location`, `project_id`).
-  - Supports `dimensions` (e.g., `output_dimensionality`) and Matryoshka `dimensions_truncated` post-truncation with L2 vector normalization and similarity scoring.
+  - `EmbeddingService` (aliased as `VectorService`) dynamically resolves active `LLM_Config` (default `tag='embedding-v1'`) for the active `Group` (`ContextVar` or explicit `group_id`) via `genkit_client.py`.
+  - Exposes `resolve_config_async()` for single-resolution batch reranking, supports `dimensions` (e.g., `output_dimensionality`) and Matryoshka `dimensions_truncated` post-truncation with L2 vector normalization and similarity scoring (`compute_cosine_scores`).
+* **`query_expansion_service.py`**:
+  - `QueryExpansionService` (singleton `query_expansion_service`) resolves group-scoped `LLM_Config` (default `tag='query-expansion'`) and generates up to `DEFAULT_MAX_ALTERNATES = 3` concise clinical/radiology alternate search phrases via Genkit structured output (`QueryExpansionOutput`, with JSON text fallback).
+  - Gracefully logs a `WARNING` and returns `[]` on unconfigured LLM, timeout, or provider/parse errors so `SearchService` falls back to the original query only.
 * **`search_service.py`**:
-  - `SearchService` (singleton `search_service`) provides both synchronous `search()` and asynchronous `search_async()` semantic vector similarity search over `embedding_vector_idx` using native Cypher 25 `SEARCH ... IN (VECTOR INDEX ...)` with automatic cached fallback to `db.index.vector.queryNodes` for older Neo4j 5.x servers (default `limit=20`, `test_id` isolation, `include_deleted` admin override with `is_deleted` flag).
-  - Deduplicates hits per target node (retaining the highest-scoring `:Embedding`), filters `group_id` against `group_id` + active descendants (`[:BELONGS_TO*1..]`) using nearest-owning-group tenancy semantics (`UPWARD_GROUP_RELATION_TYPES`), falls back to exact `vector.similarity.cosine` when filtered HNSW saturates, and performs post-LIMIT opt-in hydration for `SearchIncludeLabel` context nodes.
+  - `SearchService` (singleton `search_service`) provides synchronous `search()` (delegating to `search_async()`) and asynchronous `search_async()` hybrid retrieve-and-rerank search:
+    1. Expands the original query with up to 3 alternates via `QueryExpansionService`.
+    2. Queries Neo4j's Lucene `FULLTEXT` index (`report_text_fulltext_idx`) with escaped `OR`-combined phrases, enforcing `group_id` BFS tenancy scope (`UPWARD_GROUP_RELATION_TYPES`), `test_id` isolation, `target_field_tags`, `target_labels`, and soft-delete filters. Over-fetches `min(candidate_k * 4, 1000)` raw Lucene hits when filters are active before capping surviving candidates at `candidate_k = min(max(limit * 5, 50), 200)`.
+    3. Vectorizes queries (`is_query=True`) and uncached unique candidate texts (`is_query=False`) concurrently under `asyncio.Semaphore`, backed by a thread-safe `EmbeddingLRUCache` keyed by `(client_fingerprint, model_name, dims, sha256(text))`.
+    4. Scores candidates by `max(cosine(candidate, q_i))` across `[original, *alternates]` (recording `matched_query` and raw `lucene_score`), deduplicates per target `node_id`, applies `min_score`, sorts deterministically, and slices to `limit`.
+    5. Runs post-LIMIT opt-in context hydration for `SearchIncludeLabel` nodes strictly on the winning `<= limit` target IDs.
   - Eagerly loads the bundled `gosmart-clinical-nlu` spaCy intent models (`GOSMART_GS_NLU_MODEL_PATH`, default `./nlu_models/intent_models.zip`, built from `training/`) during `__init__()` with mtime/size-keyed caching and exposes `parse_utterance(utterance, *, ref_date=None) -> ParsedUtterance` and `nlu_ready` to classify clinical intents and extract typed slots directly from natural-language queries. Extended intent specs in `gosmart_graphite.nlu.intents` (registered via the `gosmart_clinical_nlu.intents` entry-point group) add `accession_number` (`ACCESSION_NUMBER`) slot extraction to `find_study` and `get_report`.
 * **`media_service.py`**:
   - Storage-agnostic media service implementing unified read, write, exists, delete, stat, list_files, copy, move, and DICOM dataset read/write.
@@ -170,7 +178,7 @@ graph TD
   - Parses stored DICOM Part-10 objects (via `dicomweb_service.find_instance_storage_info` and async `media_service.read`) into a GitHub-Flavored Markdown table (`Tag`, `VR`, `Length`, `Data`, `Description`) with exact wire byte lengths, `>`/`>>` nested sequence prefixes, `Item #N` separator rows, binary VR skipping, private creator resolution, ReBAC scoping, and `AuditAction.DICOM_INSTANCE_DUMPED` auditing.
   - Exposed via `GET /api/v1/dicom/instances/{sop_instance_uid}/dump` (`text/markdown; charset=utf-8`) and MCP tool `dump_dicom_instance`.
 * **`mcp_service.py`**:
-  - Exposes administrative and diagnostic MCP tools: `health_check`, `generate_mock_dicom`, `ingest_dicom_file`, `dump_dicom_instance`, `list_patients`, `get_patient_graph`, `soft_delete_relationship`, `restore_relationship`, `execute_cypher`, `echo_scu`, `get_system_info`, `update_system_info`, `bootstrap_system_defaults`, `list_dicom_configurations`, `get_dicom_configuration`, `create_dicom_configuration`, `update_dicom_configuration`, `delete_dicom_configuration`, `restore_dicom_configuration`, `list_llm_configurations`, `get_llm_configuration`, `upsert_llm_configuration`, `assign_llm_configuration_to_group`, `dissociate_llm_configuration_from_group`, `delete_llm_configuration`, `restore_llm_configuration`.
+  - Exposes administrative and diagnostic MCP tools: `health_check`, `generate_mock_dicom`, `ingest_dicom_file`, `dump_dicom_instance`, `list_patients`, `get_patient_graph`, `soft_delete_relationship`, `restore_relationship`, `search_reports`, `locate_imaging_order`, `get_encounter_clinical_context`, `execute_cypher`, `echo_scu`, `get_system_info`, `update_system_info`, `bootstrap_system_defaults`, `list_dicom_configurations`, `get_dicom_configuration`, `create_dicom_configuration`, `update_dicom_configuration`, `delete_dicom_configuration`, `restore_dicom_configuration`, `list_llm_configurations`, `get_llm_configuration`, `upsert_llm_configuration`, `assign_llm_configuration_to_group`, `dissociate_llm_configuration_from_group`, `delete_llm_configuration`, `restore_llm_configuration`.
 
 
 ### 3.5 Actor Subsystem (`actor/`)
@@ -179,11 +187,11 @@ graph TD
   - Handles messages: `PING`, `INGEST_FILE`, `INGEST_MOCK`.
   - Maintains processed counters and execution status.
 * **`fhir_actor.py`**:
-  - `FhirActor`: Subclasses `pykka.ThreadingActor` with a dedicated event loop to fetch FHIR R4B encounter bundles, register graph nodes/relationships, link `:Encounter` nodes to their target `:Group`, and dispatch fire-and-forget embedding tasks for persisted `DiagnosticReport` resources via `notify_embedding()`.
-* **`embedding_actor.py`**:
-  - `EmbeddingActor`: Subclasses `pykka.ThreadingActor` with a dedicated event loop to compute and register decoupled `:Embedding` nodes and `:EMBEDS` relationships in Neo4j asynchronously.
-  - Handles `PING`, `STATUS`, and `EmbeddingMessage` (`type="EMBED_RESOURCE"`) dispatched by `EmbeddingMethod` (initially `DIAGNOSTIC_REPORT`, invoking `DiagnosticReportService.parse_diagnostic_report()`, `compute_embeddings()`, and `graph_register()`).
-  - Accepts the full FHIR R4B `DiagnosticReport` resource, optional `group_context` / `group_id`, `tag`, and optional `test_id`, and exposes singleton helpers `get_embedding_actor()`, `stop_embedding_actor()`, and `notify_embedding()`.
+  - `FhirActor`: Subclasses `pykka.ThreadingActor` with a dedicated event loop to fetch FHIR R4B encounter bundles, register graph nodes/relationships, link `:Encounter` nodes to their target `:Group`, and dispatch fire-and-forget text indexing tasks for persisted `DiagnosticReport` resources via `notify_text_index()`.
+* **`text_index_actor.py`**:
+  - `TextIndexActor`: Subclasses `pykka.ThreadingActor` to extract and persist model-agnostic `:SearchDocument` nodes and `:HAS_TEXT` relationships in Neo4j asynchronously (no LLM or embedding computation at ingestion time).
+  - Handles `PING`, `STATUS`, and `TextIndexMessage` (`type="INDEX_RESOURCE"`) dispatched by `TextIndexMethod` (`DIAGNOSTIC_REPORT`, invoking `DiagnosticReportService.parse_diagnostic_report()` and `register_report_texts()`).
+  - Accepts the full FHIR R4B `DiagnosticReport` resource, optional `group_context` / `group_id`, and optional `test_id`, and exposes singleton helpers `get_text_index_actor()`, `stop_text_index_actor()`, and `notify_text_index()`.
   - Stopped cleanly during FastAPI lifespan shutdown after `FhirActor` and before `AuditActor` / Neo4j driver close.
 
 ### 3.6 API Subsystem (`api/`) & CLI (`cli.py`)

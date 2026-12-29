@@ -1427,6 +1427,131 @@ class FhirService:
 
         return result
 
+    ORU_ALLOWED_DIAGNOSTIC_REPORT_STATUSES: frozenset[str] = frozenset({"preliminary", "final", "corrected"})
+
+    async def fetch_oru_resources_by_accession(
+        self,
+        accession_number: str,
+        accession_system: Optional[str] = None,
+        allowed_report_statuses: Optional[frozenset[str]] = None,
+    ) -> EncRelevantResources:
+        """Fetch Encounter, Condition, and DiagnosticReport resources triggered by an ORU^R01 accession number.
+
+        Looks up ServiceRequest by accession_number (optionally scoped by accession_system),
+        resolves the linked Encounter (logging whether Encounter.status == 'finished'),
+        and concurrently fetches only Condition and DiagnosticReport resources.
+        DiagnosticReport resources are filtered to preliminary/final/corrected by default.
+        """
+        clean_acc = (accession_number or "").strip()
+        clean_acc_sys = (accession_system or "").strip()
+        status_allowlist = (
+            frozenset(s.strip().lower() for s in allowed_report_statuses)
+            if allowed_report_statuses is not None
+            else self.ORU_ALLOWED_DIAGNOSTIC_REPORT_STATUSES
+        )
+
+        if not clean_acc:
+            return EncRelevantResources(errors=["failed_to_fetch_oru_resources: empty accession_number"])
+
+        errors: list[str] = []
+        acc_search_val = f"{clean_acc},{clean_acc_sys}|{clean_acc}" if clean_acc_sys else clean_acc
+        sr_bundle = await self.fetcher.fetch_resource_bundle("ServiceRequest", {"identifier": acc_search_val})
+        matched_srs = [ServiceRequest.model_validate(r) for r in sr_bundle]
+        if not matched_srs:
+            errors.append(f"failed_to_fetch_service_request_by_accession: {clean_acc}")
+            return EncRelevantResources(errors=errors)
+
+        enc_id: Optional[str] = None
+        sr_ids: list[str] = []
+        for sr in matched_srs:
+            sr_id = getattr(sr, "id", None)
+            if sr_id:
+                sr_ids.append(str(sr_id))
+            enc_ref = getattr(sr, "encounter", None)
+            if not enc_id and enc_ref is not None:
+                raw_enc_ref = getattr(enc_ref, "reference", None)
+                if raw_enc_ref:
+                    enc_id = raw_enc_ref.strip("/").split("/")[-1]
+                elif getattr(enc_ref, "id", None):
+                    enc_id = str(enc_ref.id).strip() or None
+
+        encounter: Optional[Encounter] = None
+        if enc_id:
+            encounter = await self.fetch_encounter(encounter_id=enc_id)
+            if not encounter:
+                errors.append(f"failed_to_fetch_encounter: {enc_id}")
+        else:
+            errors.append(f"failed_to_fetch_encounter_ref_from_service_request: {clean_acc}")
+
+        tasks: dict[str, Any] = {}
+        if enc_id:
+            tasks["conditions"] = self.fetcher.fetch_resource_bundle("Condition", {"encounter": enc_id})
+            tasks["diagnostic_reports_by_enc"] = self.fetcher.fetch_resource_bundle(
+                "DiagnosticReport", {"encounter": enc_id}
+            )
+        for sr_id in sr_ids:
+            tasks[f"diagnostic_reports_by_sr:{sr_id}"] = self.fetcher.fetch_resource_bundle(
+                "DiagnosticReport", {"based-on": f"ServiceRequest/{sr_id}"}
+            )
+
+        conditions: list[Condition] = []
+        raw_reports: dict[str, dict[str, Any]] = {}
+        if tasks:
+            keys = list(tasks.keys())
+            results = await asyncio.gather(*tasks.values(), return_exceptions=True)
+            for key, res in zip(keys, results):
+                if isinstance(res, Exception):
+                    errors.append(f"Failed to fetch {key}: {res}")
+                    continue
+                if key == "conditions":
+                    for item in res:
+                        try:
+                            conditions.append(Condition.model_validate(item))
+                        except Exception as e:
+                            logger.warning("failed_to_validate_condition", error=str(e))
+                else:
+                    for item in res:
+                        rid = str(item.get("id") or "")
+                        if rid and rid not in raw_reports:
+                            raw_reports[rid] = item
+
+        diagnostic_reports: list[DiagnosticReport] = []
+        for rid, raw_dr in raw_reports.items():
+            try:
+                dr = DiagnosticReport.model_validate(raw_dr)
+            except Exception as e:
+                logger.warning("failed_to_validate_diagnostic_report", report_id=rid, error=str(e))
+                continue
+            dr_status = (getattr(dr, "status", None) or "").strip().lower()
+            if dr_status in status_allowlist:
+                diagnostic_reports.append(dr)
+            else:
+                logger.info(
+                    "oru_diagnostic_report_skipped_status",
+                    accession_number=clean_acc,
+                    report_id=rid,
+                    status=dr_status,
+                )
+
+        if encounter is not None:
+            enc_status = (getattr(encounter, "status", None) or "").strip().lower()
+            logger.info(
+                "oru_encounter_status_evaluated",
+                accession_number=clean_acc,
+                encounter_id=getattr(encounter, "id", None),
+                encounter_status=enc_status,
+                encounter_completed=(enc_status == "finished"),
+                conditions_count=len(conditions),
+                diagnostic_reports_count=len(diagnostic_reports),
+            )
+
+        return EncRelevantResources(
+            encounter=encounter,
+            conditions=conditions,
+            diagnostic_reports=diagnostic_reports,
+            errors=errors,
+        )
+
     # -------------------------------------------------------------------------
     # Graph Conversion, Safe Upsert & Cleanup
     # -------------------------------------------------------------------------

@@ -19,7 +19,6 @@ from gosmart_graphite.model.auth import (
     UsesAuthenticatorRelation,
 )
 from gosmart_graphite.model.dicom_config import HasDicomConfigurationRelation
-from gosmart_graphite.model.embedding import EmbedsRelation
 from gosmart_graphite.model.fhir.relations import FHIR_RELATION_CLASSES
 from gosmart_graphite.model.fhir_config import HasFhirConfigRelation
 from gosmart_graphite.model.graph import (
@@ -29,6 +28,7 @@ from gosmart_graphite.model.graph import (
     SystemNode,
 )
 from gosmart_graphite.model.llm_config import HasLlmConfigRelation
+from gosmart_graphite.model.search_document import HasTextRelation
 
 logger = get_logger("gosmart_gs.group_service")
 
@@ -67,8 +67,8 @@ UPWARD_GROUP_RELATION_TYPES: Tuple[str, ...] = tuple(
             HasInstanceRelation.__type__,
             # Cross-domain & clinical FHIR relationships
             *(rel_cls.__type__ for rel_cls in FHIR_RELATION_CLASSES),
-            # Decoupled vector embeddings
-            EmbedsRelation.__type__,
+            # Decoupled full-text search documents
+            HasTextRelation.__type__,
         )
     )
 )
@@ -119,35 +119,72 @@ def _validate_max_depth(max_depth: int) -> int:
 
 
 def _build_my_group_query(max_depth: int = DEFAULT_MY_GROUP_MAX_DEPTH) -> LiteralString:
-    """Build Cypher query traversing curated upward/group-affiliation relationships up to max_depth."""
+    """Build a level-by-level BFS Cypher query finding the nearest active :Group up to max_depth hops.
+
+    Avoids Neo4j's exponential VarLengthExpand(All) planner trap on unlabeled ``start`` nodes by
+    anchoring on ``start.id = $node_id`` first and stopping at the earliest hop containing a :Group.
+    """
     depth = _validate_max_depth(max_depth)
-    rel_pattern = "|".join(UPWARD_GROUP_RELATION_TYPES)
+    rel_list_literal = ", ".join(f"'{rel}'" for rel in UPWARD_GROUP_RELATION_TYPES)
+    hop_clauses = [
+        f"""
+        CALL (found, frontier, visited) {{
+            UNWIND CASE WHEN size(found) = 0 AND size(frontier) > 0 THEN frontier ELSE [] END AS a
+            MATCH (a)-[rel]-(n)
+            WHERE type(rel) IN [{rel_list_literal}]
+              AND NOT n IN visited
+              AND NOT 'System' IN labels(n)
+              AND NOT type(rel) STARTS WITH 'NOT_'
+              AND (n.Action IS NULL OR n.Action <> 'DELETE')
+              AND (rel.Action IS NULL OR rel.Action <> 'DELETE')
+              AND (type(rel) <> 'MEMBER_OF' OR coalesce(rel.status, 'ACTIVE') = 'ACTIVE')
+            WITH n,
+                 min(
+                   CASE
+                     WHEN type(rel) = 'MEMBER_OF' AND coalesce(rel.is_primary, false) = true
+                     THEN 0
+                     ELSE 1
+                   END
+                 ) AS pri
+            WITH collect(
+                   CASE
+                     WHEN 'Group' IN labels(n)
+                          AND coalesce(n.is_active, true) = true
+                     THEN {{g: n, pri: pri, depth: {hop}}}
+                   END
+                 ) AS raw_hits,
+                 collect(CASE WHEN NOT 'Group' IN labels(n) THEN n END) AS raw_next
+            RETURN [x IN raw_hits WHERE x IS NOT NULL] AS step_found,
+                   [x IN raw_next WHERE x IS NOT NULL] AS step_next
+        }}
+        WITH CASE WHEN size(found) > 0 THEN found ELSE step_found END AS found,
+             CASE WHEN size(found) > 0 THEN [] ELSE step_next END AS frontier,
+             CASE WHEN size(found) > 0 THEN visited ELSE visited + step_next END AS visited
+        """
+        for hop in range(1, depth + 1)
+    ]
+    hops_cypher = "\n".join(hop_clauses)
     query = f"""
-    MATCH p = (start {{id: $node_id}})-[:{rel_pattern}*0..{depth}]-(g:Group)
+    MATCH (start {{id: $node_id}})
     WHERE (start.Action IS NULL OR start.Action <> 'DELETE')
-      AND (g.Action IS NULL OR g.Action <> 'DELETE')
-      AND coalesce(g.is_active, true) = true
-      AND ALL(
-        n IN nodes(p)
-        WHERE (n.Action IS NULL OR n.Action <> 'DELETE')
-          AND NOT 'System' IN labels(n)
-      )
-      AND ALL(
-        r IN relationships(p)
-        WHERE (r.Action IS NULL OR r.Action <> 'DELETE')
-          AND NOT type(r) STARTS WITH 'NOT_'
-          AND (type(r) <> 'MEMBER_OF' OR coalesce(r.status, 'ACTIVE') = 'ACTIVE')
-      )
-    WITH g, p, relationships(p) AS rels
-    RETURN properties(g) AS group, length(p) AS depth
-    ORDER BY depth ASC,
-             CASE
-               WHEN any(r IN rels WHERE type(r) = 'MEMBER_OF' AND coalesce(r.is_primary, false) = true)
-               THEN 0
-               ELSE 1
-             END ASC,
-             g.code ASC,
-             g.id ASC
+      AND NOT 'System' IN labels(start)
+    WITH start,
+         CASE
+           WHEN 'Group' IN labels(start) AND coalesce(start.is_active, true) = true
+           THEN [{{g: start, pri: 1, depth: 0}}]
+           ELSE []
+         END AS found,
+         CASE
+           WHEN 'Group' IN labels(start)
+           THEN []
+           ELSE [start]
+         END AS frontier,
+         [start] AS visited
+    {hops_cypher}
+    UNWIND found AS hit
+    WITH hit.g AS g, hit.pri AS pri, hit.depth AS depth
+    RETURN properties(g) AS group, depth
+    ORDER BY depth ASC, pri ASC, g.code ASC, g.id ASC
     LIMIT 1
     """
     return cast(LiteralString, query)

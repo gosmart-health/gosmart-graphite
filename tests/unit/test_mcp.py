@@ -120,11 +120,22 @@ async def test_mcp_dump_dicom_instance_not_found_and_rebac():
 
 def _extract_payload(res):
     if res.structured_content is not None:
-        assert "result" in res.structured_content
-        result = res.structured_content["result"]
-        if isinstance(result, dict):
-            assert result == json.loads(res.content[0].text)
-        return result
+        # mcp>=2.4 returns dict payloads directly in structured_content without a "result" wrapper,
+        # while list payloads remain wrapped as {"result": [...]}.
+        if "result" in res.structured_content:
+            if isinstance(res.structured_content["result"], list):
+                return res.structured_content["result"]
+            text_payload = json.loads(res.content[0].text)
+            if "result" not in text_payload:
+                result = res.structured_content["result"]
+                if isinstance(result, dict):
+                    assert result == text_payload
+                return result
+            assert res.structured_content == text_payload
+            return res.structured_content
+        text_payload = json.loads(res.content[0].text)
+        assert res.structured_content == text_payload
+        return res.structured_content
     return json.loads(res.content[0].text)
 
 

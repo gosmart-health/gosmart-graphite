@@ -48,13 +48,23 @@ uv run --group docs zensical build --strict --clean
 - **DICOM & DICOMweb Services** — Runtime-configurable multi-SCP lifecycle
   (`C-ECHO`, `C-STORE`, `C-FIND`, `C-GET`, `C-MOVE`), presentation-context
   enforcement, and RESTful `STOW-RS` / `WADO-RS` / `QIDO-RS`.
+- **HL7 v2 MLLP Listener (opt-in)** — Per-group plain MLLP TCP listeners
+  (`HL7Configuration` / `GOSMART_GS_HL7_*`, disabled by default) with an
+  extensible message handler registry. `ORU^R01` messages trigger
+  fire-and-forget `FhirActor` imports of `Encounter`, `Condition`, and
+  `DiagnosticReport` (`preliminary`/`final`/`corrected`) by Accession Number.
+  Managed via `/api/v1/hl7` (`/status`, `/start`, `/stop`, `/simulate`,
+  `/configs`).
 - **Actor-Based Concurrency** — Pykka actors (`DicomIngestionActor`,
   `FhirActor`, `AuditActor`, `StoreSCUActor`) for non-blocking background
   processing.
 - **Storage-Agnostic Media Service** — Unified async interface for local disk,
   GCS (`gs://`), S3 (`s3://`), Azure Blob (`az://`), and Windows UNC shares.
-- **Vector Embeddings & GraphRAG** — Group-scoped `LLM_Config` nodes resolved
-  via Genkit (Ollama and Google Vertex AI / Gemini).
+- **Hybrid Full-Text Search & GraphRAG** — Model-agnostic `:SearchDocument`
+  nodes (`[:HAS_TEXT]`) indexed in Neo4j Lucene (`report_text_fulltext_idx`),
+  combined with group-scoped `LLM_Config` query expansion (`query-expansion`)
+  and on-the-fly cosine reranking via Genkit (Ollama and Google Vertex AI /
+  Gemini).
 - **Security & Auth** — JWT access/refresh tokens, API keys (`gs_live_`),
   Google OAuth2/OIDC, scoped RBAC, and Argon2 password hashing.
 - **Built-in MCP Server & CLI** — StreamableHTTP, SSE, and STDIO transports for

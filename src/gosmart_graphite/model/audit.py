@@ -53,9 +53,18 @@ class AuditAction(str, Enum):
     FHIR_CONFIGURATION_CREATED = "FHIR Configuration Created"
     FHIR_CONFIGURATION_ASSIGNED = "FHIR Configuration Associated with Group"
 
+    # HL7 Configuration & Protocol Actions
+    HL7_CONFIGURATION_CREATED = "HL7 Configuration Created"
+    HL7_CONFIGURATION_CHANGED = "HL7 Configuration Changed"
+    HL7_CONFIGURATION_REMOVED = "HL7 Configuration Removed"
+    HL7_MESSAGE_RECEIVED = "HL7 Message Received"
+    HL7_MESSAGE_REJECTED = "HL7 Message Rejected"
+    HL7_FHIR_TRIGGER_DISPATCHED = "HL7 FHIR Trigger Dispatched"
+
     # FHIR Query Actions
     FHIR_ENCOUNTER_CONTEXT_ACCESSED = "FHIR Encounter Clinical Context Accessed"
     FHIR_SERVICE_REQUEST_LOCATED = "FHIR ServiceRequest Located"
+    REPORTS_SEARCHED = "Reports Searched"
 
     # LLM Configuration Actions
     LLM_CONFIGURATION_CREATED = "LLM Configuration Created"

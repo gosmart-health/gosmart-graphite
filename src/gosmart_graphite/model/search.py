@@ -22,27 +22,37 @@ class SearchIncludeLabel(StrEnum):
 
 
 class SearchResult(BaseModel):
-    """Deduplicated semantic search hit pointing to a matched domain graph node."""
+    """Deduplicated hybrid search hit pointing to a matched domain graph node."""
 
-    score: float = Field(..., description="Vector similarity score in [0.0, 1.0]")
+    score: float = Field(..., description="Best cosine similarity score across expanded queries, mapped to [0.0, 1.0]")
+    lucene_score: Optional[float] = Field(
+        default=None,
+        description="Raw Lucene/BM25 score returned from full-text candidate retrieval",
+    )
+    matched_query: Optional[str] = Field(
+        default=None,
+        description="Original or expanded query phrase that produced the highest cosine similarity score",
+    )
     node_label: str = Field(..., description="Primary Neo4j label of the matched target node")
     node_id: str = Field(..., description="Deterministic UUIDv5 id of the matched target node")
-    text: str = Field(..., description="Source text stored on the highest-scoring matched :Embedding node")
+    text: str = Field(..., description="Indexed source text stored on the highest-scoring matched :SearchDocument node")
     target_field_tag: Optional[str] = Field(
         default=None,
-        description="Field/aspect tag of the winning :Embedding node (e.g. 'FINDINGS', 'CONCLUSION')",
+        description="Field/aspect tag of the winning :SearchDocument node (e.g. 'FINDINGS', 'CONCLUSION')",
     )
     model_tag: Optional[str] = Field(
         default=None,
-        description="Embedding modelTag used to produce the matched vector",
+        description="Embedding LLM_Config tag used for query-time cosine reranking",
     )
-    embedding_id: Optional[str] = Field(
+    document_id: Optional[str] = Field(
         default=None,
-        description="Deterministic id of the winning :Embedding node",
+        description="Deterministic id of the winning :SearchDocument node",
     )
     is_deleted: bool = Field(
         default=False,
-        description="True when the matched target node, :Embedding node, or :EMBEDS relationship is soft-deleted",
+        description=(
+            "True when the matched target node, :SearchDocument node, or :HAS_TEXT relationship is soft-deleted"
+        ),
     )
 
     # Opt-in related clinical & DICOM context nodes (populated only when requested via `include`)

@@ -9,6 +9,7 @@ from starlette.datastructures import Headers, QueryParams
 from starlette.responses import JSONResponse
 from starlette.types import Receive, Scope, Send
 
+from gosmart_graphite.actor.audit_actor import record_audit
 from gosmart_graphite.core.auth_dependency import (
     reset_active_group_id,
     resolve_accessible_group_ids,
@@ -18,6 +19,7 @@ from gosmart_graphite.core.config import get_settings
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.core.security import decode_token
 from gosmart_graphite.db.neo4j import neo4j_client
+from gosmart_graphite.model.audit import AuditAction
 from gosmart_graphite.model.dicom_config import (
     DICOMConfigurationCreateRequest,
     DICOMConfigurationUpdateRequest,
@@ -30,10 +32,13 @@ from gosmart_graphite.service.dicom_dump_service import (
     get_instance_dicom_dump_markdown,
 )
 from gosmart_graphite.service.dicom_service import dicom_service
+from gosmart_graphite.service.embedding_service import DEFAULT_EMBEDDING_TAG
 from gosmart_graphite.service.fhir_service import ServiceRequestNotFoundError, fhir_service
 from gosmart_graphite.service.graph_service import graph_service
 from gosmart_graphite.service.llm_config_service import llm_config_service
 from gosmart_graphite.service.pynetdicom_service import pynetdicom_service
+from gosmart_graphite.service.query_expansion_service import DEFAULT_MAX_ALTERNATES, DEFAULT_QUERY_EXPANSION_TAG
+from gosmart_graphite.service.search_service import DEFAULT_SEARCH_LIMIT, search_service
 from gosmart_graphite.service.system_service import system_service
 from gosmart_graphite.service.user_service import user_service
 
@@ -478,12 +483,121 @@ async def get_encounter_clinical_context(
 
 
 @mcp.tool()
+async def search_reports(
+    query: str,
+    group_id: Optional[str] = None,
+    limit: int = DEFAULT_SEARCH_LIMIT,
+    min_score: Optional[float] = None,
+    include: Optional[List[str]] = None,
+    target_labels: Optional[List[str]] = None,
+    target_field_tags: Optional[List[str]] = None,
+    include_deleted: bool = False,
+    test_id: Optional[str] = None,
+    max_alternates: int = DEFAULT_MAX_ALTERNATES,
+    tag: Optional[str] = None,
+    expansion_tag: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Search indexed diagnostic report text via Lucene full-text, LLM expansion, and cosine reranking.
+
+    Expands the natural-language query into up to `max_alternates` clinical synonyms via the
+    group-scoped `query-expansion` LLM_Config, retrieves filtered :SearchDocument candidates from
+    Neo4j's Lucene FULLTEXT index (`report_text_fulltext_idx`), and reranks them by max cosine
+    similarity across original + expanded queries using the `embedding-v1` LLM_Config.
+
+    Optional `include` values hydrate related graph nodes on the top `limit` hits only:
+    'Encounter', 'FHIR_Patient', 'ImagingStudy', 'Patient', 'Study'.
+    Setting `include_deleted=True` requires PLATFORM_ADMIN or Admin privileges.
+
+    ALWAYS use this tool instead of execute_cypher for free-text diagnostic report search.
+    """
+    acted_by = get_current_mcp_acted_by(fallback="mcp_agent")
+    if include_deleted:
+        try:
+            check_mcp_admin_role()
+        except PermissionError as exc:
+            record_audit(
+                action=AuditAction.REPORTS_SEARCHED,
+                actor_id=acted_by,
+                actor=acted_by,
+                target_id="search:reports",
+                target="SearchDocument Lucene hybrid search",
+                status_code=403,
+                status_message="Forbidden",
+                severity="WARNING",
+                result="Denied include_deleted=True for non-admin MCP caller",
+                details={"query": query, "include_deleted": True, "authorized": False},
+                test_id=test_id,
+            )
+            raise ToolError(str(exc)) from exc
+
+    accessible_group_ids = await _resolve_mcp_accessible_group_ids()
+    effective_group_id = group_id if group_id is not None else get_current_mcp_group()
+    effective_tag = tag.strip() if isinstance(tag, str) and tag.strip() else DEFAULT_EMBEDDING_TAG
+    effective_expansion_tag = (
+        expansion_tag.strip()
+        if isinstance(expansion_tag, str) and expansion_tag.strip()
+        else DEFAULT_QUERY_EXPANSION_TAG
+    )
+
+    try:
+        results = await search_service.search_async(
+            query,
+            group_id=effective_group_id,
+            accessible_group_ids=accessible_group_ids,
+            limit=limit,
+            min_score=min_score,
+            tag=effective_tag,
+            expansion_tag=effective_expansion_tag,
+            max_alternates=max_alternates,
+            include=include,
+            target_labels=target_labels,
+            target_field_tags=target_field_tags,
+            include_deleted=include_deleted,
+            test_id=test_id,
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise ToolError(str(exc)) from exc
+
+    serialized = _to_json_safe([r.model_dump(mode="json", exclude_none=True) for r in results])
+    logger.info(
+        "mcp_reports_searched",
+        query=query,
+        group_id=effective_group_id,
+        count=len(serialized),
+        limit=limit,
+        include_deleted=include_deleted,
+        test_id=test_id,
+    )
+    record_audit(
+        action=AuditAction.REPORTS_SEARCHED,
+        actor_id=acted_by,
+        actor=acted_by,
+        target_id="search:reports",
+        target="SearchDocument Lucene hybrid search",
+        status_code=200,
+        status_message="OK",
+        severity="INFO",
+        result=f"Returned {len(serialized)} search result(s)",
+        details={
+            "query": query,
+            "group_id": effective_group_id,
+            "result_count": len(serialized),
+            "limit": limit,
+            "include_deleted": include_deleted,
+            "include": list(include) if include else None,
+        },
+        test_id=test_id,
+    )
+    return {"query": query, "count": len(serialized), "results": serialized}
+
+
+@mcp.tool()
 async def execute_cypher(query: str, parameters_json: Optional[str] = None) -> List[Dict[str, Any]]:
     """Execute a custom Cypher query against the Neo4j graph database (PLATFORM_ADMIN / Admin only).
 
     Do NOT use this tool for clinical FHIR encounter context, conditions, observations,
-    procedures, diagnostic reports, or imaging-order lookups; use locate_imaging_order
-    and get_encounter_clinical_context instead.
+    procedures, diagnostic reports, imaging-order lookups, or free-text report search; use
+    search_reports, locate_imaging_order, and get_encounter_clinical_context instead.
     """
     try:
         check_mcp_admin_role()

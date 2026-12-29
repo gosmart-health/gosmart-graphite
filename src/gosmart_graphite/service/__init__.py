@@ -34,9 +34,17 @@ from gosmart_graphite.service.group_service import (
 from gosmart_graphite.service.llm_config_service import LLMConfigService, llm_config_service
 from gosmart_graphite.service.media_service import MediaService, media_service
 from gosmart_graphite.service.pynetdicom_service import PyNetDicomService, pynetdicom_service
+from gosmart_graphite.service.query_expansion_service import (
+    DEFAULT_MAX_ALTERNATES,
+    DEFAULT_QUERY_EXPANSION_TAG,
+    QueryExpansionOutput,
+    QueryExpansionService,
+    query_expansion_service,
+)
 from gosmart_graphite.service.search_service import (
     DEFAULT_NLU_MODEL_PATH,
     DEFAULT_SEARCH_LIMIT,
+    EmbeddingLRUCache,
     ParsedUtterance,
     SearchService,
     search_service,
@@ -73,6 +81,12 @@ __all__ = [
     "ParsedUtterance",
     "PyNetDicomService",
     "pynetdicom_service",
+    "DEFAULT_MAX_ALTERNATES",
+    "DEFAULT_QUERY_EXPANSION_TAG",
+    "EmbeddingLRUCache",
+    "QueryExpansionOutput",
+    "QueryExpansionService",
+    "query_expansion_service",
     "SearchService",
     "search_service",
     "GroupService",

@@ -3,19 +3,22 @@
 from __future__ import annotations
 
 import asyncio
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Literal, Optional, Sequence, Union
 
 import numpy as np
 from genkit import Genkit
-from genkit_google_genai import GoogleAI, VertexAI
-from genkit_ollama import Ollama
 
 from gosmart_graphite.core.config import Settings, get_settings
 from gosmart_graphite.core.logging import get_logger
 from gosmart_graphite.model.llm_config import LLM_Config
+from gosmart_graphite.service.genkit_client import (
+    GenkitClientCache,
+    create_genkit_client,
+    resolve_genkit_model_name,
+    resolve_genkit_provider,
+)
 
 if TYPE_CHECKING:
     from gosmart_graphite.service.llm_config_service import LLMConfigService
@@ -48,6 +51,12 @@ INSTRUCTION_PREFIXES: dict[str, dict[str, Any]] = {
     "embeddinggemma-2": {
         "search": "task: search result | query: ",
         "document": "title: ${title} | text: ",  # If you have a title provide it instead of none
+        "is_parametric": False,
+        "parameterStyle": "",
+    },
+    "gemini-embedding": {
+        "search": "",
+        "document": "",
         "is_parametric": False,
         "parameterStyle": "",
     },
@@ -240,8 +249,11 @@ class EmbeddingService:
         self._llm_config_service: Optional[LLMConfigService] = llm_config_service
         self._ai: Optional[Genkit] = ai
         self.settings: Settings = settings or get_settings()
-        self._client_cache: dict[tuple[Any, ...], Genkit] = {}
-        self._cache_lock = threading.Lock()
+        self._genkit_cache = GenkitClientCache()
+
+    @property
+    def _client_cache(self) -> dict[tuple[Any, ...], Genkit]:
+        return self._genkit_cache._cache
 
     def _get_llm_config_service(self) -> LLMConfigService:
         if self._llm_config_service is not None:
@@ -324,33 +336,13 @@ class EmbeddingService:
     ) -> str:
         """Determine the active provider ('ollama', 'googleai', or 'vertexai') from LLM_Config or model."""
         cfg = config or self._static_config
-        target_model = (model or (cfg.model if cfg else "") or "").strip()
-        provider = (cfg.provider if cfg else "").strip().lower()
         api_key = resolved_api_key if resolved_api_key is not None else (self._resolve_api_key(cfg) if cfg else "")
-        project_id = (cfg.project_id if cfg else None) or self.settings.GOOGLE_CLOUD_PROJECT
-
-        if target_model.startswith("ollama/"):
-            return "ollama"
-        if target_model.startswith("googleai/"):
-            return "googleai"
-        if target_model.startswith("vertexai/"):
-            if api_key and not project_id:
-                return "googleai"
-            return "vertexai"
-
-        if provider == "ollama":
-            return "ollama"
-        if provider in ("googleai", "google_ai", "gemini"):
-            return "googleai"
-        if provider in ("vertexai", "vertex", "vertex_ai", "google", "google_vertex"):
-            if api_key and not project_id:
-                return "googleai"
-            return "vertexai"
-
-        if cfg and (cfg.url or "").strip():
-            return "ollama"
-
-        return provider
+        return resolve_genkit_provider(
+            cfg,
+            model=model,
+            resolved_api_key=api_key,
+            fallback_project_id=self.settings.GOOGLE_CLOUD_PROJECT,
+        )
 
     def resolve_embedder_name(
         self,
@@ -360,25 +352,12 @@ class EmbeddingService:
     ) -> str:
         """Return the fully-qualified Genkit embedder identifier (e.g. 'ollama/nomic-embed-text:latest')."""
         cfg = config or self._static_config
-        raw_model = (model or (cfg.model if cfg else "") or "").strip()
-        if not raw_model:
-            raise ValueError("LLM_Config model is not configured.")
-
-        provider = self.resolve_provider(config=cfg, model=raw_model, resolved_api_key=resolved_api_key)
-
-        target_model = raw_model
-        for prefix in ("ollama/", "googleai/", "vertexai/"):
-            if target_model.startswith(prefix):
-                target_model = target_model[len(prefix) :]
-                break
-
-        if provider in ("ollama", "googleai", "vertexai"):
-            return f"{provider}/{target_model}"
-
-        raw_provider = cfg.provider if cfg else ""
-        raise ValueError(
-            f"Unsupported or missing vector embedding provider '{raw_provider}'. "
-            "Expected 'ollama', 'googleai', or 'vertexai'."
+        api_key = resolved_api_key if resolved_api_key is not None else (self._resolve_api_key(cfg) if cfg else "")
+        return resolve_genkit_model_name(
+            cfg,
+            model=model,
+            resolved_api_key=api_key,
+            fallback_project_id=self.settings.GOOGLE_CLOUD_PROJECT,
         )
 
     def _get_or_create_genkit(
@@ -392,20 +371,12 @@ class EmbeddingService:
         if self._ai is not None:
             return self._ai
 
-        fingerprint = (
-            provider,
-            cfg.client_fingerprint(
-                resolved_api_key=api_key,
-                fallback_project_id=self.settings.GOOGLE_CLOUD_PROJECT,
-            ),
+        return self._genkit_cache.get_or_create(
+            cfg,
+            provider=provider,
+            api_key=api_key,
+            fallback_project_id=self.settings.GOOGLE_CLOUD_PROJECT,
         )
-        with self._cache_lock:
-            cached = self._client_cache.get(fingerprint)
-            if cached is not None:
-                return cached
-            client = self._create_genkit(cfg, provider=provider, api_key=api_key)
-            self._client_cache[fingerprint] = client
-            return client
 
     def _create_genkit(
         self,
@@ -415,32 +386,27 @@ class EmbeddingService:
         api_key: str,
     ) -> Genkit:
         """Instantiate Genkit with the Ollama, GoogleAI, or VertexAI plugin from LLM_Config."""
-        if provider == "ollama":
-            base_url = (cfg.url or "").strip() or None
-            logger.debug("initializing_genkit_ollama", base_url=base_url, tag=cfg.tag)
-            return Genkit(plugins=[Ollama(base_url=base_url)])
+        return create_genkit_client(
+            cfg,
+            provider=provider,
+            api_key=api_key,
+            fallback_project_id=self.settings.GOOGLE_CLOUD_PROJECT,
+        )
 
-        effective_key = api_key.strip() or None
-
-        if provider == "googleai":
-            logger.debug("initializing_genkit_googleai", has_api_key=bool(effective_key), tag=cfg.tag)
-            return Genkit(plugins=[GoogleAI(api_key=effective_key)])
-
-        if provider == "vertexai":
-            project = cfg.project_id or self.settings.GOOGLE_CLOUD_PROJECT
-            location = (cfg.location or "us-central1").strip()
-            logger.debug(
-                "initializing_genkit_vertexai",
-                project=project,
-                location=location,
-                has_api_key=bool(effective_key),
-                tag=cfg.tag,
-            )
-            return Genkit(plugins=[VertexAI(project=project, location=location, api_key=effective_key)])
-
-        raise ValueError(
-            f"Unsupported or missing vector embedding provider '{cfg.provider}'. "
-            "Expected 'ollama', 'googleai', or 'vertexai'."
+    async def resolve_config_async(
+        self,
+        *,
+        tag: str = DEFAULT_EMBEDDING_TAG,
+        group_id: Optional[str] = None,
+        test_id: Optional[str] = None,
+        llm_config: Optional[LLM_Config] = None,
+    ) -> LLM_Config:
+        """Resolve the active embedding LLM_Config once for reuse across a search/rerank batch."""
+        return await self._resolve_runtime_config(
+            tag=tag,
+            group_id=group_id,
+            test_id=test_id,
+            llm_config=llm_config,
         )
 
     async def _resolve_runtime_config(
